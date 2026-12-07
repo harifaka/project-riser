@@ -1316,10 +1316,16 @@ const app = {
         document.getElementById('axAiScore').innerText = data.ai_match_score + '%';
         
         const maxTs = Math.max(1, data.tshirt_cost.S, data.tshirt_cost.M, data.tshirt_cost.L, data.tshirt_cost.XL);
-        document.getElementById('axS').style.height = (data.tshirt_cost.S / maxTs * 100) + 'px';
-        document.getElementById('axM').style.height = (data.tshirt_cost.M / maxTs * 100) + 'px';
-        document.getElementById('axL').style.height = (data.tshirt_cost.L / maxTs * 100) + 'px';
-        document.getElementById('axXL').style.height = (data.tshirt_cost.XL / maxTs * 100) + 'px';
+        const TRACK_HEIGHT = 80;
+        const barHeight = value => {
+            const count = Number(value) || 0;
+            if (!count) return '0px';
+            return `${Math.max(6, Math.round((count / maxTs) * TRACK_HEIGHT))}px`;
+        };
+        document.getElementById('axS').style.height = barHeight(data.tshirt_cost.S);
+        document.getElementById('axM').style.height = barHeight(data.tshirt_cost.M);
+        document.getElementById('axL').style.height = barHeight(data.tshirt_cost.L);
+        document.getElementById('axXL').style.height = barHeight(data.tshirt_cost.XL);
         
         document.getElementById('analyticsModal').style.display = 'flex';
     },

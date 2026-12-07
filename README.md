@@ -2,6 +2,34 @@
 
 Project Riser is a local resurrection suite for abandoned repos and archived AI conversations. It keeps repository ZIPs, code analysis, and chat bodies in memory while persisting only the lightweight metadata needed to resume work across restarts. The app is designed for developer recovery workflows: scan GitHub repos, surface the titles immediately, then refresh cards as deeper analysis completes; link old chats to a repo; and generate a Time Travel prompt for re-entry.
 
+## Screenshots
+
+<p align="center">
+  <a href="docs/screenshots/01-repository-graveyard.png">
+    <img src="docs/screenshots/01-repository-graveyard.png" alt="Repository graveyard grid with repo cards, tags, effort, mood, and linked conversation counts" width="760">
+  </a>
+</p>
+
+<p align="center"><em><strong>Repository graveyard</strong> — repository cards stream in before analysis finishes, showing tags, effort, mood, and linked conversations.</em></p>
+
+<p align="center">
+  <a href="docs/screenshots/02-chat-corpus.png">
+    <img src="docs/screenshots/02-chat-corpus.png" alt="Chat corpus with source and closure summary, day heatmap, tag reverse counts, and four-word conversation titles" width="760">
+  </a>
+</p>
+
+<p align="center"><em><strong>Chat corpus</strong> — source and closure summary, GitHub-style day heatmap, tag reverse counts, and strict 4-word titles with one-sentence summaries.</em></p>
+
+<p align="center">
+  <a href="docs/screenshots/03-graveyard-analytics.png">
+    <img src="docs/screenshots/03-graveyard-analytics.png" alt="Graveyard analytics dashboard with Coma Index, Mood X-Ray, T-shirt effort sizing, and AI corpus match score" width="760">
+  </a>
+</p>
+
+<p align="center"><em><strong>Graveyard analytics</strong> — Coma Index, Mood X-Ray, T-shirt effort sizing, and AI corpus match score.</em></p>
+
+_Screenshots use synthetic demo data; no real repositories, tokens, or chat exports are included._
+
 ## What it is
 
 Project Riser is a privacy-first local tool for:
@@ -65,10 +93,54 @@ The interface includes:
 
 ## Setup
 
-1. Install dependencies with `pip install -r requirements.txt`.
-2. Optionally install the separate Laya model stack with `pip install -r requirements-laya.txt`.
-3. Start the local Ollama service and ensure a model is available, such as `llama3.1`.
-4. Run `docker-compose up --build` from the project root.
+Two supported paths: Docker (recommended) or a local Python environment. Both expect a running Ollama service with a model such as `llama3.1`, and both expose the app at http://localhost:5000.
+
+### Option A: Docker (recommended)
+
+Requirements: Docker with Compose v2, plus an Ollama service running on the host.
+
+1. Pull a model in Ollama:
+   ```bash
+   ollama pull llama3.1
+   ```
+2. Build and start the stack from the project root:
+   ```bash
+   docker-compose up --build
+   ```
+   With Compose v2 the equivalent command is `docker compose up --build`.
+3. Open http://localhost:5000 and enter your GitHub PAT and Ollama connection details.
+
+The compose file publishes port 5000 and mounts `data/`, `uploads/`, and `output/` into the container. It also maps `host.docker.internal:host-gateway`, so the container reaches an Ollama server running on your machine at `http://host.docker.internal:11434`. The `deploy.resources.reservations.devices` block is optional NVIDIA GPU passthrough for the transformers backend: keep it when Docker has the NVIDIA Container Toolkit, and remove the `deploy:` block when the host has no NVIDIA GPU so Compose can schedule the container.
+
+### Option B: Local Python
+
+Requirements: Python 3.10+ and a local Ollama service.
+
+1. Create a virtual environment and install dependencies:
+   ```bash
+   python -m venv .venv
+
+   # Windows
+   .venv\Scripts\activate
+
+   # macOS / Linux
+   source .venv/bin/activate
+
+   pip install -r requirements.txt
+   ```
+2. Optionally install the separate Laya model stack:
+   ```bash
+   pip install -r requirements-laya.txt
+   ```
+3. Start Ollama and make sure a model is available:
+   ```bash
+   ollama pull llama3.1
+   ollama serve
+   ```
+4. Run the app:
+   ```bash
+   python app.py
+   ```
 5. Open http://localhost:5000 and provide your GitHub PAT and Ollama connection details.
 
 The application is designed to stay local. It does not clone repos to disk, does not write chat exports to uploads/, and does not dump generated analysis artifacts into output/.
