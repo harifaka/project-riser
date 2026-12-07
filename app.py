@@ -4,6 +4,7 @@ import uuid
 import datetime
 import hashlib
 import threading
+import time
 import requests
 import re
 import io
@@ -26,6 +27,19 @@ DATA_DIR = BASE_DIR / 'data'
 DATA_DIR.mkdir(exist_ok=True)
 TAGS_CACHE_PATH = DATA_DIR / 'tags.json'
 SCAN_CACHE_PATH = DATA_DIR / 'scan_cache.json'
+
+
+def write_json_atomic(path, payload):
+    temp_path = path.with_name(f'{path.name}.tmp')
+    temp_path.write_text(json.dumps(payload, indent=2), encoding='utf-8')
+    for attempt in range(3):
+        try:
+            os.replace(temp_path, path)
+            return
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(0.05)
 
 
 class FIFOCache:
@@ -168,7 +182,7 @@ class StateManager:
                 self._save_timer = None
             self._dirty_writes = 0
             payload = self._scan_payload()
-        SCAN_CACHE_PATH.write_text(json.dumps(payload, indent=2), encoding='utf-8')
+            write_json_atomic(SCAN_CACHE_PATH, payload)
 
     def note_scan_dirty(self):
         with self.lock:
@@ -212,7 +226,7 @@ class StateManager:
                 "assignments": self.tag_assignments,
                 "settings": self.settings,
             }
-            TAGS_CACHE_PATH.write_text(json.dumps(payload, indent=2), encoding='utf-8')
+            write_json_atomic(TAGS_CACHE_PATH, payload)
 
     @staticmethod
     def _json_safe(value):
@@ -252,6 +266,41 @@ class StateManager:
             'secrets_found': secrets,
             'smells_found': smells,
         }
+
+    def replace_source_conversations(self, source_file, chats):
+        with self.lock:
+            existing = [chat for chat in self.conversations if chat.get('source_file') == source_file]
+            preserved = {}
+            for chat in existing:
+                manual = list(self.tag_assignments.get('chats', {}).get(str(chat.get('id')), []) or [])
+                if manual:
+                    preserved[ChatLinker.chat_fingerprint(chat)] = manual
+            self.conversations = [chat for chat in self.conversations if chat.get('source_file') != source_file]
+            for chat in chats:
+                manual = preserved.get(ChatLinker.chat_fingerprint(chat))
+                if manual:
+                    self.tag_assignments.setdefault('chats', {})[str(chat.get('id'))] = list(manual)
+            self.conversations.extend(chats)
+            valid = {str(chat.get('id')) for chat in self.conversations}
+            changed = bool(preserved)
+            for key in list(self.tag_assignments.setdefault('chats', {})):
+                if key not in valid:
+                    self.tag_assignments['chats'].pop(key, None)
+                    changed = True
+            ChatLinker.rebind_loaded_chats()
+        if changed:
+            self.save_tag_cache()
+
+    def prune_chat_assignments(self):
+        with self.lock:
+            valid = {str(chat.get('id')) for chat in self.conversations}
+            chats = self.tag_assignments.setdefault('chats', {})
+            removed = [key for key in chats if key not in valid]
+            for key in removed:
+                chats.pop(key, None)
+        if removed:
+            self.save_tag_cache()
+        return bool(removed)
 
     def start_scan_generation(self):
         with self.lock:
@@ -434,6 +483,8 @@ def chat_overview_payload():
         if day_counts:
             start = datetime.date.fromisoformat(min(day_counts))
             end = datetime.date.fromisoformat(max(day_counts))
+            if (end - start).days > 3660:
+                start = end - datetime.timedelta(days=3660)
             cursor = start
             while cursor <= end:
                 key = cursor.isoformat()
@@ -463,6 +514,12 @@ executor = ThreadPoolExecutor(max_workers=4)
 
 
 class LLMService:
+    _resolve_cache = {}
+    _failure_until = {}
+    _cache_lock = threading.Lock()
+    _RESOLVE_TTL = 60.0
+    _FAILURE_COOLDOWN = 15.0
+
     @staticmethod
     def clamp_description(text, word_budget=None):
         if text is None:
@@ -483,8 +540,15 @@ class LLMService:
     @staticmethod
     def resolve_ollama_url(url=None):
         preferred = (url or '').strip()
+        in_docker = LLMService.is_running_in_docker()
+        cache_key = (preferred.rstrip('/'), in_docker)
+        now = time.monotonic()
+        with LLMService._cache_lock:
+            cached = LLMService._resolve_cache.get(cache_key)
+            if cached and now - cached[1] < LLMService._RESOLVE_TTL:
+                return cached[0]
         candidates = []
-        if LLMService.is_running_in_docker():
+        if in_docker:
             candidates.extend([
                 'http://host.docker.internal:11434',
                 'http://gateway.docker.internal:11434',
@@ -501,6 +565,7 @@ class LLMService:
                 'http://127.0.0.1:11434'
             ])
 
+        resolved = None
         seen = set()
         for candidate in candidates:
             norm = candidate.rstrip('/')
@@ -508,15 +573,21 @@ class LLMService:
                 continue
             seen.add(norm)
             try:
-                resp = requests.get(f"{norm}/api/tags", timeout=3)
+                resp = requests.get(f"{norm}/api/tags", timeout=2)
                 if resp.status_code == 200:
-                    return norm
+                    resolved = norm
+                    break
             except Exception:
                 continue
 
-        if preferred:
-            return preferred.rstrip('/')
-        return 'http://host.docker.internal:11434' if LLMService.is_running_in_docker() else 'http://localhost:11434'
+        if resolved is None:
+            if preferred:
+                resolved = preferred.rstrip('/')
+            else:
+                resolved = 'http://host.docker.internal:11434' if in_docker else 'http://localhost:11434'
+        with LLMService._cache_lock:
+            LLMService._resolve_cache[cache_key] = (resolved, time.monotonic())
+        return resolved
 
     @staticmethod
     def list_available_models(url):
@@ -595,6 +666,11 @@ class LLMService:
                 state.settings['ollama_url'] = resolved_url
             except Exception:
                 pass
+        failure_key = (resolved_url, str(model))
+        with LLMService._cache_lock:
+            down_until = LLMService._failure_until.get(failure_key, 0)
+            if down_until > time.monotonic():
+                return LLMService.fallback_for_prompt(prompt)
         try:
             response = requests.post(
                 f'{resolved_url}/api/generate',
@@ -602,17 +678,25 @@ class LLMService:
                 timeout=45,
             )
             if response.status_code != 200:
+                with LLMService._cache_lock:
+                    LLMService._failure_until[failure_key] = time.monotonic() + LLMService._FAILURE_COOLDOWN
                 fallback = LLMService.fallback_for_prompt(prompt)
                 print(f'[llm-fallback] non-200 response ({response.status_code}): {fallback}')
                 return fallback
             payload = response.json() or {}
             result = str(payload.get('response', '')).strip()
             if not result:
+                with LLMService._cache_lock:
+                    LLMService._failure_until[failure_key] = time.monotonic() + LLMService._FAILURE_COOLDOWN
                 fallback = LLMService.fallback_for_prompt(prompt)
                 print(f'[llm-fallback] empty response: {fallback}')
                 return fallback
+            with LLMService._cache_lock:
+                LLMService._failure_until.pop(failure_key, None)
             return result
         except Exception:
+            with LLMService._cache_lock:
+                LLMService._failure_until[failure_key] = time.monotonic() + LLMService._FAILURE_COOLDOWN
             fallback = LLMService.fallback_for_prompt(prompt)
             print(f'[llm-fallback] offline/unavailable: {fallback}')
             return fallback
@@ -724,18 +808,111 @@ class LayaDecisionService:
         return scored or None
 
 
+_TITLE_STOPWORDS = {
+    'the', 'and', 'for', 'with', 'that', 'this', 'from', 'are', 'was', 'were', 'you', 'your',
+    'our', 'not', 'but', 'have', 'has', 'had', 'will', 'just', 'into', 'about', 'then', 'than',
+    'them', 'they', 'what', 'when', 'where', 'which', 'while', 'would', 'could', 'should',
+    'there', 'their', 'been', 'being', 'also', 'can', 'its', 'let', 'use', 'using', 'used',
+    'is', 'to', 'of', 'in', 'on', 'at', 'as', 'an', 'a', 'i', 'we', 'it', 'my', 'me', 'do',
+    'does', 'did', 'how', 'why', 'all', 'any', 'some', 'very', 'too', 'so', 'if', 'or', 'by',
+}
+
+
+class _HtmlConversationExtractor(HTMLParser):
+    BLOCK_TAGS = {'article', 'br', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'p', 'pre', 'td', 'tr'}
+    SKIP_TAGS = {'script', 'style', 'title', 'noscript'}
+    ROLE_LABELS = {'prompt', 'response', 'you said', 'gemini said', 'chatgpt said', 'assistant said'}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocks = []
+        self.buffer = []
+        self.stack = []
+        self.role_stack = []
+        self.skip_depth = 0
+
+    @staticmethod
+    def _role_hint(tag, attrs):
+        values = [tag]
+        for key, value in attrs:
+            if key in ('class', 'id', 'data-message-author-role', 'data-test-id', 'aria-label'):
+                values.append(str(value or ''))
+        hint = ' '.join(values).lower()
+        if re.search(r'\b(user|query|prompt|human)\b', hint):
+            return 'user'
+        if re.search(r'\b(assistant|model|response|bot)\b', hint):
+            return 'assistant'
+        return None
+
+    def _current_role(self):
+        return self.role_stack[-1] if self.role_stack else None
+
+    def _flush(self):
+        text = re.sub(r'\s+', ' ', ''.join(self.buffer)).strip()
+        self.buffer = []
+        if not text:
+            return
+        role = self._current_role()
+        if role and text.lower() in self.ROLE_LABELS:
+            return
+        self.blocks.append((role, text))
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        role = self._role_hint(tag, attrs)
+        self.stack.append((tag, role))
+        if role:
+            self.role_stack.append(role)
+        if tag in self.BLOCK_TAGS:
+            self._flush()
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP_TAGS and self.skip_depth:
+            self.skip_depth -= 1
+            return
+        if self.skip_depth:
+            return
+        role_boundary = bool(self.stack and self.stack[-1][0] == tag and self.stack[-1][1])
+        if tag in self.BLOCK_TAGS or role_boundary:
+            self._flush()
+        while self.stack:
+            open_tag, role = self.stack.pop()
+            if role:
+                self.role_stack.pop()
+            if open_tag == tag:
+                break
+
+    def handle_data(self, data):
+        if not self.skip_depth:
+            self.buffer.append(data)
+
+    def close(self):
+        self._flush()
+        super().close()
+
+
 class ChatAnalyzer:
     @staticmethod
     def _fallback_title(text):
         words = re.findall(r"[A-Za-z0-9']+", (text or ''))
-        meaningful = [w for w in words if len(w) > 2]
+        meaningful = [w for w in words if len(w) > 2 and w.lower() not in _TITLE_STOPWORDS]
         if len(meaningful) < 4:
-            fallback = (text or '').split()
-            meaningful = [w for w in fallback if w.strip()]
+            meaningful = [w for w in words if len(w) > 2]
+        if len(meaningful) < 4:
+            meaningful = [w for w in (text or '').split() if w.strip()]
         words = meaningful[:4]
         defaults = ['Imported', 'Chat', 'Summary', 'Conversation']
         words.extend(defaults[len(words):])
-        return ' '.join(words)[:80]
+        title = ' '.join(words)[:80]
+        return title[:1].upper() + title[1:] if title else 'Imported Chat Summary Conversation'
 
     @staticmethod
     def _strict_title(title, text):
@@ -774,7 +951,10 @@ class ChatAnalyzer:
         text = str(raw).strip()
         if not text:
             return None
-        if not text.startswith('{'):
+        fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, flags=re.DOTALL)
+        if fenced:
+            text = fenced.group(1)
+        elif not text.startswith('{'):
             match = re.search(r'\{.*\}', text, flags=re.DOTALL)
             if match:
                 text = match.group(0)
@@ -816,8 +996,12 @@ class ChatAnalyzer:
             'did the AI fail giving bad context (CONTEXT_LOST), or did it just end abruptly (TIMEOUT)? '
             'Reply with ONE exact word.\nChat end: ' + last_messages[-1000:]
         )
-        closure = LLMService.ask(prompt, url, model)
-        return closure if closure in {'SOLVED', 'CONTEXT_LOST', 'TIMEOUT'} else 'TIMEOUT'
+        raw = str(LLMService.ask(prompt, url, model) or '').upper()
+        for label in ('CONTEXT_LOST', 'SOLVED', 'TIMEOUT'):
+            pattern = r'\bCONTEXT[ _]LOST\b' if label == 'CONTEXT_LOST' else rf'\b{label}\b'
+            if re.search(pattern, raw):
+                return label
+        return 'TIMEOUT'
 
     @staticmethod
     def _clean_text(value):
@@ -829,39 +1013,47 @@ class ChatAnalyzer:
         return text.strip()
 
     @staticmethod
-    def _extract_html_text(raw_html):
+    def _extract_html_blocks(raw_html):
         if not raw_html:
             return []
+        extractor = _HtmlConversationExtractor()
+        try:
+            extractor.feed(raw_html)
+            extractor.close()
+        except Exception:
+            return []
+        return list(extractor.blocks)
 
-        class TextExtractor(HTMLParser):
-            BLOCK_TAGS = {'article', 'br', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'p', 'pre', 'td', 'tr'}
-            SKIP_TAGS = {'script', 'style', 'title'}
+    @staticmethod
+    def _extract_html_text(raw_html):
+        return [text for _role, text in ChatAnalyzer._extract_html_blocks(raw_html)]
 
-            def __init__(self):
-                super().__init__(convert_charrefs=True)
-                self.parts = []
-                self.skip_depth = 0
+    @staticmethod
+    def _extract_html_messages(raw_html):
+        messages = []
+        for role, text in ChatAnalyzer._extract_html_blocks(raw_html):
+            if role not in ('user', 'assistant'):
+                continue
+            if messages and messages[-1]['role'] == role:
+                messages[-1]['text'] = f"{messages[-1]['text']}\n{text}".strip()
+            else:
+                messages.append({'role': role, 'text': text})
+        return messages
 
-            def handle_starttag(self, tag, attrs):
-                if tag in self.SKIP_TAGS:
-                    self.skip_depth += 1
-                elif not self.skip_depth and tag in self.BLOCK_TAGS:
-                    self.parts.append('\n')
-
-            def handle_endtag(self, tag):
-                if tag in self.SKIP_TAGS and self.skip_depth:
-                    self.skip_depth -= 1
-                elif not self.skip_depth and tag in self.BLOCK_TAGS:
-                    self.parts.append('\n')
-
-            def handle_data(self, data):
-                if not self.skip_depth:
-                    self.parts.append(data)
-
-        extractor = TextExtractor()
-        extractor.feed(raw_html)
-        text = ''.join(extractor.parts)
-        return [re.sub(r'\s+', ' ', block).strip() for block in re.split(r'\n+', text) if block.strip()]
+    @staticmethod
+    def _extract_html_date(raw_html):
+        patterns = (
+            r'(?is)<meta[^>]+(?:property|name)=["\'](?:article:published_time|date|created)["\'][^>]+content=["\']([^"\']+)',
+            r'(?is)<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:article:published_time|date|created)["\']',
+            r'(?is)<time[^>]+datetime=["\']([^"\']+)',
+        )
+        for pattern in patterns:
+            match = re.search(pattern, raw_html or '')
+            if match:
+                day = ChatAnalyzer._coerce_day(match.group(1))
+                if day:
+                    return day
+        return None
 
     @staticmethod
     def _extract_from_mapping(mapping):
@@ -883,10 +1075,7 @@ class ChatAnalyzer:
             return parts
 
         for node in mapping.values():
-            if isinstance(node, dict):
-                add_value(node)
-            elif isinstance(node, str):
-                add_value(node)
+            add_value(node)
 
         return [p for p in parts if p]
 
@@ -894,9 +1083,18 @@ class ChatAnalyzer:
     def _coerce_day(value):
         if value is None or value == '':
             return None
+        if isinstance(value, datetime.datetime):
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=datetime.timezone.utc)
+            return value.date().isoformat()
         if isinstance(value, (int, float)):
+            number = float(value)
+            if number <= 0:
+                return None
+            if number > 100000000000:
+                number /= 1000.0
             try:
-                return datetime.datetime.fromtimestamp(float(value), datetime.timezone.utc).date().isoformat()
+                return datetime.datetime.fromtimestamp(number, datetime.timezone.utc).date().isoformat()
             except (OverflowError, OSError, ValueError):
                 return None
         if isinstance(value, str):
@@ -914,6 +1112,122 @@ class ChatAnalyzer:
         return None
 
     @staticmethod
+    def _normalize_role(value):
+        text = str(value or '').lower()
+        if 'assistant' in text or 'model' in text:
+            return 'assistant'
+        if 'user' in text or 'human' in text:
+            return 'user'
+        if 'system' in text or 'tool' in text or 'function' in text:
+            return 'system'
+        return ''
+
+    @staticmethod
+    def _message_text(message):
+        if not isinstance(message, dict):
+            return ''
+        content = message.get('content')
+        if content is None or content == '':
+            for key in ('text', 'parts', 'value', 'response', 'prompt', 'message'):
+                if message.get(key) not in (None, ''):
+                    content = message[key]
+                    break
+        parts = ChatAnalyzer._extract_from_mapping({'content': content})
+        for key in ('text', 'value', 'response', 'prompt'):
+            value = message.get(key)
+            if isinstance(value, str) and value.strip():
+                parts.append(value)
+        return '\n'.join(dict.fromkeys(part for part in parts if str(part).strip()))
+
+    @staticmethod
+    def _chatgpt_mapping_messages(payload):
+        mapping = payload.get('mapping')
+        if not isinstance(mapping, dict):
+            return []
+        current_node = payload.get('current_node')
+        nodes = []
+        from_chain = False
+        if current_node and current_node in mapping:
+            from_chain = True
+            seen = set()
+            node_id = current_node
+            chain = []
+            while node_id and node_id in mapping and node_id not in seen:
+                seen.add(node_id)
+                node = mapping[node_id]
+                if not isinstance(node, dict):
+                    break
+                chain.append(node)
+                node_id = node.get('parent')
+            nodes = list(reversed(chain))
+        else:
+            nodes = list(mapping.values())
+
+        collected = []
+        for index, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                continue
+            message = node.get('message')
+            if not isinstance(message, dict):
+                message = node if (node.get('content') or node.get('author')) else None
+            if not isinstance(message, dict):
+                continue
+            author = message.get('author') or node.get('author') or {}
+            role = ChatAnalyzer._normalize_role(author.get('role') if isinstance(author, dict) else author)
+            if role == 'system':
+                continue
+            if role not in ('user', 'assistant'):
+                role = 'user'
+            text = ChatAnalyzer._message_text(message)
+            if not text:
+                continue
+            created = message.get('create_time')
+            if created is None:
+                created = node.get('create_time')
+            try:
+                created = float(created) if created is not None else None
+            except (TypeError, ValueError):
+                created = None
+            collected.append({
+                'role': role,
+                'text': text,
+                'created': created,
+                'index': index,
+            })
+
+        if not from_chain:
+            collected.sort(key=lambda item: (item['created'] is None, item['created'] or 0.0, item['index']))
+        messages = []
+        for item in collected:
+            if messages and messages[-1]['role'] == item['role'] and messages[-1]['text'] == item['text']:
+                continue
+            messages.append({'role': item['role'], 'text': item['text']})
+        return messages
+
+    @staticmethod
+    def _extract_message_list(raw_messages):
+        text_parts = []
+        messages = []
+        for msg in raw_messages:
+            if not isinstance(msg, dict):
+                continue
+            payload = msg.get('message') if isinstance(msg.get('message'), dict) else msg
+            text = ChatAnalyzer._message_text(payload)
+            if not text:
+                continue
+            author = payload.get('author') or msg.get('author') or {}
+            role = ChatAnalyzer._normalize_role(author.get('role') if isinstance(author, dict) else author)
+            if not role:
+                role = ChatAnalyzer._normalize_role(payload.get('role') or msg.get('role'))
+            if role == 'system':
+                continue
+            if role not in ('user', 'assistant'):
+                role = 'user'
+            text_parts.append(text)
+            messages.append({'role': role, 'text': text})
+        return text_parts, messages
+
+    @staticmethod
     def _extract_from_json(data):
         found = []
         if isinstance(data, list):
@@ -921,27 +1235,11 @@ class ChatAnalyzer:
                 found.extend(ChatAnalyzer._extract_from_json(item))
         elif isinstance(data, dict):
             if 'mapping' in data:
-                messages = []
                 mapping = data.get('mapping')
-                if isinstance(mapping, dict):
-                    for node in mapping.values():
-                        if not isinstance(node, dict):
-                            continue
-                        message = node.get('message') or node
-                        if not isinstance(message, dict):
-                            continue
-                        content = message.get('content') or message.get('text') or message.get('parts') or ''
-                        message_text = ' '.join(ChatAnalyzer._extract_from_mapping({'content': content}))
-                        if not message_text:
-                            continue
-                        author = message.get('author') or node.get('author') or {}
-                        role = author.get('role', '') if isinstance(author, dict) else str(author)
-                        role = str(role or message.get('role') or 'user').lower()
-                        messages.append({
-                            'role': 'assistant' if 'assistant' in role or 'model' in role else 'user',
-                            'text': message_text,
-                        })
-                text_parts = [message['text'] for message in messages] or ChatAnalyzer._extract_from_mapping(mapping)
+                messages = ChatAnalyzer._chatgpt_mapping_messages(data)
+                text_parts = [message['text'] for message in messages]
+                if not text_parts:
+                    text_parts = ChatAnalyzer._extract_from_mapping(mapping)
                 found.append({
                     'title': data.get('title', 'Imported Chat'),
                     'source': 'ChatGPT',
@@ -949,50 +1247,37 @@ class ChatAnalyzer:
                     'messages': messages,
                     'created_on': ChatAnalyzer._coerce_day(data.get('create_time') or data.get('update_time')),
                 })
-            elif 'messages' in data:
-                text_parts = []
-                messages = []
-                for msg in data.get('messages', []):
-                    if isinstance(msg, dict):
-                        message_parts = ChatAnalyzer._extract_from_mapping({'message': msg})
-                        for key in ('text', 'content', 'parts', 'value', 'response', 'prompt'):
-                            value = msg.get(key)
-                            if isinstance(value, str) and value.strip() and value not in message_parts:
-                                message_parts.append(value)
-                        message_parts = list(dict.fromkeys(part for part in message_parts if part.strip()))
-                        if not message_parts:
-                            continue
-                        text_parts.extend(message_parts)
-                        author = msg.get('author') or {}
-                        role = author.get('role', '') if isinstance(author, dict) else str(author)
-                        role = str(role or msg.get('role') or 'user').lower()
-                        messages.append({
-                            'role': 'assistant' if 'assistant' in role or 'model' in role else 'user',
-                            'text': ' '.join(message_parts),
-                        })
-                if text_parts:
-                    found.append({
-                        'title': data.get('title', 'Imported Chat'),
-                        'source': 'Gemini',
-                        'text_parts': text_parts,
-                        'messages': messages,
-                        'created_on': ChatAnalyzer._coerce_day(data.get('update_time') or data.get('updateTime') or data.get('timestamp') or data.get('create_time')),
-                    })
             else:
-                for key in ('title', 'text', 'content', 'prompt', 'response', 'value'):
-                    if key in data and isinstance(data[key], str):
+                raw_messages = None
+                for key in ('messages', 'turns', 'contents', 'history'):
+                    value = data.get(key)
+                    if isinstance(value, list):
+                        raw_messages = value
+                        break
+                if raw_messages is not None:
+                    text_parts, messages = ChatAnalyzer._extract_message_list(raw_messages)
+                    if text_parts:
                         found.append({
-                            'title': data.get('title', 'Imported Chat'),
+                            'title': data.get('title') or data.get('name') or 'Imported Chat',
                             'source': 'Gemini',
-                            'text_parts': [data[key]],
+                            'text_parts': text_parts,
+                            'messages': messages,
                             'created_on': ChatAnalyzer._coerce_day(data.get('update_time') or data.get('updateTime') or data.get('timestamp') or data.get('create_time')),
                         })
-                        break
-                if not found:
-                    if 'conversations' in data:
-                        found.extend(ChatAnalyzer._extract_from_json(data['conversations']))
-                    if 'chat' in data:
-                        found.extend(ChatAnalyzer._extract_from_json(data['chat']))
+                else:
+                    for key in ('title', 'text', 'content', 'prompt', 'response', 'value'):
+                        if key in data and isinstance(data[key], str):
+                            found.append({
+                                'title': data.get('title', 'Imported Chat'),
+                                'source': 'Gemini',
+                                'text_parts': [data[key]],
+                                'created_on': ChatAnalyzer._coerce_day(data.get('update_time') or data.get('updateTime') or data.get('timestamp') or data.get('create_time')),
+                            })
+                            break
+                    if not found:
+                        for key in ('conversations', 'chat', 'conversation'):
+                            if key in data:
+                                found.extend(ChatAnalyzer._extract_from_json(data[key]))
         return found
 
     @staticmethod
@@ -1008,10 +1293,20 @@ class ChatAnalyzer:
         except Exception:
             parsed_entries = []
 
-        if not parsed_entries and ('<html' in raw_text.lower() or '<div' in raw_text.lower() or '<p' in raw_text.lower()):
-            title = re.search(r'(?is)<title\b[^>]*>(.*?)</title>', raw_text)
-            title_text = ChatAnalyzer._clean_text(title.group(1)) if title else 'Gemini Export'
-            parsed_entries = [{'title': title_text, 'source': 'Gemini', 'text_parts': ChatAnalyzer._extract_html_text(raw_text), 'created_on': None}]
+        if not parsed_entries:
+            lowered = raw_text.lower()
+            if any(token in lowered for token in ('<!doctype', '<html', '<body', '<article', '<div', '<p ')):
+                title = re.search(r'(?is)<title\b[^>]*>(.*?)</title>', raw_text)
+                title_text = ChatAnalyzer._clean_text(title.group(1)) if title else 'Gemini Export'
+                html_messages = ChatAnalyzer._extract_html_messages(raw_text)
+                text_parts = [message['text'] for message in html_messages] or ChatAnalyzer._extract_html_text(raw_text)
+                parsed_entries = [{
+                    'title': title_text,
+                    'source': 'Gemini',
+                    'text_parts': text_parts,
+                    'messages': html_messages,
+                    'created_on': ChatAnalyzer._extract_html_date(raw_text),
+                }]
 
         if not parsed_entries:
             parsed_entries = [{'title': 'Imported Chat', 'source': 'Gemini', 'text_parts': [raw_text[:4000]], 'created_on': None}]
@@ -1029,7 +1324,7 @@ class ChatAnalyzer:
                 summary = summary_payload['summary']
                 language = summary_payload['language']
             else:
-                title = ChatAnalyzer._fallback_title(full_text)
+                title = ChatAnalyzer._strict_title(conv.get('title'), full_text)
                 summary = ChatAnalyzer._normalize_summary(LLMService.clamp_description(full_text, state.settings.get('description_word_budget', 18)))
                 language = ChatAnalyzer._detect_language(full_text)
             tags = LayaDecisionService().score(full_text)
@@ -1340,6 +1635,10 @@ _LINK_STOPWORDS = {
     'our', 'not', 'but', 'have', 'has', 'had', 'will', 'just', 'into', 'about', 'then', 'than',
     'them', 'they', 'what', 'when', 'where', 'which', 'while', 'would', 'could', 'should',
     'there', 'their', 'been', 'being', 'also', 'can', 'its', 'let', 'use', 'using', 'used',
+    'each', 'every', 'same', 'such', 'only', 'more', 'most', 'other', 'another', 'still',
+    'next', 'first', 'last', 'new', 'old', 'one', 'two', 'three', 'much', 'many', 'even',
+    'ever', 'again', 'back', 'down', 'out', 'off', 'through', 'after', 'before', 'over',
+    'under', 'between', 'during', 'here', 'there', 'very', 'too', 'all', 'any', 'some',
 }
 
 
@@ -1369,18 +1668,19 @@ class ChatLinker:
         explicit = repo.get('readme_excerpt') or repo.get('readme') or ''
         if explicit:
             return str(explicit)[:800]
-        key = repo.get('name') or repo.get('full_name')
-        blob = state.repo_cache.get(key) if key else None
-        if not blob:
-            return ''
-        try:
-            with zipfile.ZipFile(io.BytesIO(blob)) as archive:
-                for info in archive.infolist():
-                    if info.is_dir() or not info.filename.upper().endswith('README.MD'):
-                        continue
-                    return archive.read(info).decode('utf-8', errors='ignore')[:800]
-        except Exception:
-            return ''
+        keys = [key for key in (repo.get('full_name'), repo.get('name')) if key]
+        for key in keys:
+            blob = state.repo_cache.get(key)
+            if not blob:
+                continue
+            try:
+                with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+                    for info in archive.infolist():
+                        if info.is_dir() or not info.filename.upper().endswith('README.MD'):
+                            continue
+                        return archive.read(info).decode('utf-8', errors='ignore')[:800]
+            except Exception:
+                continue
         return ''
 
     @staticmethod
@@ -1441,7 +1741,7 @@ class ChatLinker:
         words = ', '.join(sorted(overlap)[:4])
         if not words:
             return 'This conversation matches how the repository behaves, not only its name.'
-        return f'This conversation follows the same unfinished work on {words}.'
+        return f'This conversation shares unfinished work around {words}.'
 
     def llm_decision(self, repo, chat, cheap_score, overlap):
         prompt = (
@@ -1461,14 +1761,26 @@ class ChatLinker:
 
     @staticmethod
     def parse_decision(raw):
-        match = re.search(r'\{.*\}', raw or '', flags=re.DOTALL)
-        if not match:
+        text = str(raw or '').strip()
+        if not text:
             return None
-        try:
-            payload = json.loads(match.group(0))
-        except Exception:
-            return None
-        if not isinstance(payload, dict) or 'match' not in payload:
+        candidates = [text]
+        fenced = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, flags=re.DOTALL)
+        if fenced:
+            candidates.insert(0, fenced.group(1))
+        greedy = re.search(r'\{.*\}', text, flags=re.DOTALL)
+        if greedy:
+            candidates.append(greedy.group(0))
+        payload = None
+        for candidate in candidates:
+            try:
+                parsed = json.loads(candidate)
+            except Exception:
+                continue
+            if isinstance(parsed, dict) and 'match' in parsed:
+                payload = parsed
+                break
+        if payload is None:
             return None
         try:
             score = float(payload.get('match'))
@@ -1588,37 +1900,41 @@ class ChatLinker:
     def run(self, generation):
         with state.lock:
             repo_ids = [repo.get('id') for repo in state.repos if repo.get('status') == 'ready']
-        for repo_id in repo_ids:
-            if not state.is_current_link(generation):
-                return
-            with state.lock:
-                repo = next((item for item in state.repos if str(item.get('id')) == str(repo_id)), None)
-                chats = list(state.conversations)
-                if repo is None:
-                    continue
-                snapshot = dict(repo)
-            auto_links = self.propose_links(snapshot, chats)
-            flush_now = False
-            with state.lock:
+        try:
+            for repo_id in repo_ids:
                 if not state.is_current_link(generation):
                     return
-                current = next((item for item in state.repos if str(item.get('id')) == str(repo_id)), None)
-                if current is not None:
-                    rejected = set(current.get('rejected_chat_fingerprints') or [])
-                    current['linked_chats'] = ChatLinker.merge_links(current.get('linked_chats'), auto_links, rejected)
-                    state.link_done += 1
-                    flush_now = state.note_scan_dirty()
-            if flush_now:
+                with state.lock:
+                    repo = next((item for item in state.repos if str(item.get('id')) == str(repo_id)), None)
+                    chats = list(state.conversations)
+                    if repo is None:
+                        continue
+                    snapshot = dict(repo)
+                auto_links = self.propose_links(snapshot, chats)
+                flush_now = False
+                with state.lock:
+                    if not state.is_current_link(generation):
+                        return
+                    current = next((item for item in state.repos if str(item.get('id')) == str(repo_id)), None)
+                    if current is not None:
+                        rejected = set(current.get('rejected_chat_fingerprints') or [])
+                        current['linked_chats'] = ChatLinker.merge_links(current.get('linked_chats'), auto_links, rejected)
+                        state.link_done += 1
+                        flush_now = state.note_scan_dirty()
+                if flush_now:
+                    state.flush_scan_cache()
+        except Exception as exc:
+            state.log(f'[linker] failed: {exc}')
+        finally:
+            finished = False
+            with state.lock:
+                if state.is_current_link(generation):
+                    state.link_in_progress = False
+                    state.link_done = state.link_total
+                    finished = True
+            if finished:
+                state.log(f'[linker] linked conversations across {len(repo_ids)} repos')
                 state.flush_scan_cache()
-        finished = False
-        with state.lock:
-            if state.is_current_link(generation):
-                state.link_in_progress = False
-                state.link_done = state.link_total
-                finished = True
-        if finished:
-            state.log(f'[linker] linked conversations across {len(repo_ids)} repos')
-            state.flush_scan_cache()
 
 
 class TimeTravelService:
@@ -1652,22 +1968,30 @@ class TimeTravelService:
             return 'Repo not found in state.'
         chat_context = TimeTravelService.linked_memory(repo)
 
-        zip_content = state.repo_cache.get(repo['name'])
-        if not zip_content and token:
-            resp = requests.get(f"https://api.github.com/repos/{repo['name']}/zipball", headers={'Authorization': f'token {token}'})
+        cache_keys = [key for key in (repo.get('full_name'), repo.get('name')) if key]
+        zip_content = None
+        for key in cache_keys:
+            zip_content = state.repo_cache.get(key)
+            if zip_content:
+                break
+        if not zip_content and token and repo.get('full_name'):
+            resp = requests.get(f"https://api.github.com/repos/{repo['full_name']}/zipball", headers={'Authorization': f'token {token}'})
             if resp.status_code == 200:
                 zip_content = resp.content
-                state.repo_cache.put(repo['name'], zip_content)
+                state.repo_cache.put(repo['full_name'], zip_content)
 
         readme_content = str(repo.get('readme_excerpt') or 'No README found.')
         main_code = ''
         if readme_content == 'No README found.' and zip_content:
-            with zipfile.ZipFile(io.BytesIO(zip_content)) as z:
-                for info in z.infolist():
-                    if 'README.md' in info.filename.upper():
-                        readme_content = z.read(info).decode('utf-8', errors='ignore')[:1000]
-                    if info.filename.endswith(('main.py', 'index.js', 'app.py', 'App.js')) and not main_code:
-                        main_code = z.read(info).decode('utf-8', errors='ignore')[:1000]
+            try:
+                with zipfile.ZipFile(io.BytesIO(zip_content)) as z:
+                    for info in z.infolist():
+                        if 'README.md' in info.filename.upper():
+                            readme_content = z.read(info).decode('utf-8', errors='ignore')[:1000]
+                        if info.filename.endswith(('main.py', 'index.js', 'app.py', 'App.js')) and not main_code:
+                            main_code = z.read(info).decode('utf-8', errors='ignore')[:1000]
+            except Exception as exc:
+                state.log(f'[time-travel] unable to read cached zip for {repo.get("full_name")}: {exc}')
         elif not readme_content:
             readme_content = 'No README found.'
 
@@ -1675,9 +1999,9 @@ class TimeTravelService:
 **Role:** You are a senior AI coding assistant. We are resuming development on an abandoned project. You must act as if no time has passed.
 
 ## 1. Project Context
-**Project Name:** {repo['name']}
-**Current Assessment:** Effort is {repo['tshirt']}, developer left feeling {repo['mood']}.
-**Description:** {repo['description']}
+**Project Name:** {repo.get('full_name') or repo.get('name')}
+**Current Assessment:** Effort is {repo.get('tshirt') or 'M'}, developer left feeling {repo.get('mood') or 'DONE'}.
+**Description:** {repo.get('description') or ''}
 
 ## 2. Past AI Memory
 {chat_context}
@@ -1780,7 +2104,7 @@ def update_settings():
         return jsonify({'settings': state.settings, 'tags': state.tags})
     payload = request.get_json(silent=True) or {}
     if 'cache_size' in payload:
-        state.settings['cache_size'] = max(5, min(20, int(payload.get('cache_size', state.settings['cache_size']))))
+        state.settings['cache_size'] = max(1, min(20, int(payload.get('cache_size', state.settings['cache_size']))))
         state.repo_cache.set_capacity(state.settings['cache_size'])
     if 'chunk_size' in payload:
         state.settings['chunk_size'] = max(1, int(payload.get('chunk_size', state.settings['chunk_size'])))
@@ -1828,10 +2152,14 @@ def list_chat_files():
 
 @app.route('/api/chat_files/<path:filename>', methods=['DELETE'])
 def delete_chat_file(filename):
-    safe_name = secure_filename(filename)
-    state.chat_files = [f for f in state.chat_files if f['name'] != safe_name]
-    state.conversations = [c for c in state.conversations if c.get('source_file') != safe_name]
-    return jsonify({'status': 'success', 'removed': safe_name})
+    known = {str(item.get('name')) for item in state.chat_files}
+    target = filename if filename in known else secure_filename(filename)
+    with state.lock:
+        state.chat_files = [f for f in state.chat_files if f.get('name') != target]
+        state.conversations = [c for c in state.conversations if c.get('source_file') != target]
+        ChatLinker.rebind_loaded_chats()
+    state.prune_chat_assignments()
+    return jsonify({'status': 'success', 'removed': target})
 
 
 @app.route('/api/import_chat_directory', methods=['POST'])
@@ -1839,6 +2167,8 @@ def import_chat_directory():
     payload = request.get_json(silent=True) or {}
     source_name = str(payload.get('source_type') or 'ChatGPT').strip() or 'ChatGPT'
     folder_name = str(payload.get('folder_name') or source_name).strip() or source_name
+    ollama_url = str(payload.get('ollama_url') or state.settings.get('ollama_url') or '').strip()
+    ollama_model = str(payload.get('ollama_model') or state.settings.get('ollama_model') or '').strip()
     imported = []
     for raw_chat in payload.get('chats') or []:
         if not isinstance(raw_chat, dict):
@@ -1866,8 +2196,8 @@ def import_chat_directory():
         if len(raw_title.split()) != 4 or not raw_summary or not raw_language:
             summary_payload = ChatAnalyzer._build_strict_summary(
                 text,
-                state.settings.get('ollama_url'),
-                state.settings.get('ollama_model'),
+                ollama_url,
+                ollama_model,
             )
         title = ChatAnalyzer._strict_title(raw_title or (summary_payload or {}).get('title'), text)
         summary = ChatAnalyzer._normalize_summary(
@@ -1879,8 +2209,8 @@ def import_chat_directory():
         if closure not in {'SOLVED', 'CONTEXT_LOST', 'TIMEOUT'}:
             closure = ChatAnalyzer._classify_closure(
                 text,
-                state.settings.get('ollama_url'),
-                state.settings.get('ollama_model'),
+                ollama_url,
+                ollama_model,
             )
         tags = raw_chat.get('tags') or {}
         if not isinstance(tags, dict):
@@ -1903,8 +2233,7 @@ def import_chat_directory():
             record['tags'] = LayaDecisionService().score(text)
         imported.append(record)
     if imported:
-        state.conversations.extend(imported)
-        ChatLinker.rebind_loaded_chats()
+        state.replace_source_conversations(folder_name, imported)
     state.chat_files = [f for f in state.chat_files if f.get('name') != folder_name]
     state.chat_files.append({'name': folder_name, 'type': source_name, 'size': 0, 'uploaded_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})
     return jsonify({'status': 'success', 'count': len(imported), 'files': state.chat_files})
@@ -1927,11 +2256,11 @@ def upload_chats():
                 chat['source'] = forced_source
             elif forced_source and chat.get('source'):
                 chat['source'] = forced_source if str(chat.get('source')).lower() in ('chatgpt', 'gemini') else chat.get('source')
-        state.conversations.extend(parsed)
-        ChatLinker.rebind_loaded_chats()
+        if parsed:
+            state.replace_source_conversations(safe_name, parsed)
         uploaded_count += len(parsed)
-        state.chat_files = [f for f in state.chat_files if f['name'] != safe_name]
-        state.chat_files.append({'name': safe_name, 'source_type': forced_source or (parsed[0].get('source') if parsed else 'Unknown'), 'size': len(file_content), 'uploaded_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})
+        state.chat_files = [f for f in state.chat_files if f.get('name') != safe_name]
+        state.chat_files.append({'name': safe_name, 'type': forced_source or (parsed[0].get('source') if parsed else 'Unknown'), 'size': len(file_content), 'uploaded_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})
     return jsonify({'status': 'success', 'count': uploaded_count, 'files': state.chat_files})
 
 
@@ -2103,17 +2432,21 @@ def _retag_one(chat_id, generation):
                 return
             chat = next((item for item in state.conversations if str(item.get('id')) == str(chat_id)), None)
             text = (chat or {}).get('text') or ''
-        if chat is None:
-            return
-        tags = LayaDecisionService().score(text)
+        tags = None
+        if chat is not None:
+            try:
+                tags = LayaDecisionService().score(text)
+            except Exception as exc:
+                state.log(f'[laya] retag failed for {chat_id}: {exc}')
         finished = False
         with state.lock:
             if generation != state.chat_retag_generation:
                 return
-            chat['tags'] = tags
-            valid = {str(tag.get('id')) for tag in state.tags}
-            manual = state.tag_assignments.setdefault('chats', {}).get(str(chat_id), []) or []
-            state.tag_assignments['chats'][str(chat_id)] = [item for item in manual if str(item) in valid]
+            if chat is not None and tags is not None:
+                chat['tags'] = tags
+                valid = {str(tag.get('id')) for tag in state.tags}
+                manual = state.tag_assignments.setdefault('chats', {}).get(str(chat_id), []) or []
+                state.tag_assignments['chats'][str(chat_id)] = [item for item in manual if str(item) in valid]
             state.chat_retag_done += 1
             finished = state.chat_retag_done >= state.chat_retag_total
             if finished:
@@ -2209,7 +2542,6 @@ def update_repo_link(repo_id, fingerprint):
     action = str(payload.get('action') or '').strip().lower()
     if action not in ('unlink', 'pin', 'unpin'):
         return jsonify({'error': 'Action must be unlink, pin, or unpin.'}), 400
-    flush_now = False
     with state.lock:
         repo = _repo_by_id(repo_id)
         if repo is None:
@@ -2225,12 +2557,10 @@ def update_repo_link(repo_id, fingerprint):
             repo['linked_chats'] = [item for item in links if item.get('fingerprint') != fingerprint]
         else:
             link['pinned'] = action == 'pin'
-        flush_now = state.note_scan_dirty()
-    if flush_now:
-        state.flush_scan_cache()
-    else:
-        state.flush_scan_cache()
-    return jsonify({'status': 'success', 'repo': public_repo(_repo_by_id(repo_id))})
+        state.note_scan_dirty()
+    state.flush_scan_cache()
+    updated = _repo_by_id(repo_id)
+    return jsonify({'status': 'success', 'repo': public_repo(updated) if updated else None})
 
 
 @app.route('/api/time_travel/<repo_id>', methods=['POST'])

@@ -6,6 +6,8 @@ const app = {
     assignTarget: 'repos',
     repoMap: {},
     linkRepoId: null,
+    linkRenderSignature: null,
+    linkListBound: false,
     exportHandles: { ChatGPT: null, Gemini: null },
     currentTab: 'repos',
     init() {
@@ -17,7 +19,6 @@ const app = {
         document.getElementById('cacheVal').innerText = document.getElementById('cacheSlider').value;
         urlField.addEventListener('change', () => this.refreshOllamaModels());
         urlField.addEventListener('blur', () => this.refreshOllamaModels());
-        this.loadTags();
         this.resolveOllamaUrl();
         this.restoreDirectoryHandles();
         this.listChatFiles();
@@ -174,17 +175,23 @@ const app = {
         const payload = {
             source_type: kind,
             folder_name: folderHandle.name,
+            ollama_url: localStorage.getItem('ollamaUrl') || 'http://localhost:11434',
+            ollama_model: localStorage.getItem('ollamaModel') || 'llama3.1',
             chats: conversations,
         };
         document.getElementById('chatStatus').innerText = `⏳ Reading ${conversations.length} ${kind} conversations locally...`;
-        const data = await this.fetchJson('/api/import_chat_directory', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-        });
-        document.getElementById('chatStatus').innerText = `✅ Imported ${data.count} ${kind} conversations from ${folderHandle.name}.`;
-        this.listChatFiles();
-        this.pollChats();
+        try {
+            const data = await this.fetchJson('/api/import_chat_directory', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            document.getElementById('chatStatus').innerText = `✅ Imported ${data.count} ${kind} conversations from ${folderHandle.name}.`;
+            await this.listChatFiles();
+            await this.pollChats();
+        } catch (error) {
+            document.getElementById('chatStatus').innerText = `⚠️ ${error.message || 'Unable to import the chat export.'}`;
+        }
     },
     async collectExportConversations(folderHandle, kind) {
         const files = await this.listRelevantExportFiles(folderHandle, kind);
@@ -195,7 +202,9 @@ const app = {
                 const text = await this.readTextFromHandle(file.handle);
                 const parsed = this.parseExportContent(kind, text, file.name);
                 for (const item of parsed) {
-                    const media = mediaFiles.slice(0, 8).map(asset => ({
+                    const haystack = `${item.title || ''} ${item.text || ''}`.toLowerCase();
+                    const relatedMedia = mediaFiles.filter(asset => asset.name && haystack.includes(asset.name.toLowerCase()));
+                    const media = relatedMedia.slice(0, 8).map(asset => ({
                         path: asset.path,
                         filename: asset.name,
                         kind: asset.kind,
@@ -295,7 +304,7 @@ const app = {
             }
             return this.parseGeminiPayload(json, fileName);
         } catch (error) {
-            if (kind === 'Gemini' && /<html|<body|<div|<p/i.test(trimmed)) {
+            if (kind === 'Gemini' && /<!doctype|<html|<body|<div|<p\b|<article|<section|<main/i.test(trimmed)) {
                 return this.parseGeminiHtml(trimmed, fileName);
             }
             const safeText = trimmed.slice(0, 4000);
@@ -309,6 +318,88 @@ const app = {
                 tags: {},
             }];
         }
+    },
+    normalizeRole(value) {
+        const text = String(value || '').toLowerCase();
+        if (text.includes('assistant') || text.includes('model')) return 'assistant';
+        if (text.includes('user') || text.includes('human')) return 'user';
+        if (text.includes('system') || text.includes('tool') || text.includes('function')) return 'system';
+        return '';
+    },
+    messageTextFromObject(message) {
+        if (!message || typeof message !== 'object') return '';
+        let content = message.content;
+        if (content === undefined || content === null || content === '') {
+            for (const key of ['text', 'parts', 'value', 'response', 'prompt', 'message']) {
+                if (message[key] !== undefined && message[key] !== null && message[key] !== '') {
+                    content = message[key];
+                    break;
+                }
+            }
+        }
+        const pieces = [];
+        const initial = this.collectTextFromValue(content || '');
+        if (initial) pieces.push(initial);
+        for (const extra of [message.text, message.value, message.response, message.prompt]) {
+            if (typeof extra !== 'string') continue;
+            const cleaned = extra.replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').trim();
+            if (cleaned && !pieces.includes(cleaned)) pieces.push(cleaned);
+        }
+        return pieces.join('\n').trim();
+    },
+    normalizeMessageList(rawMessages) {
+        return (rawMessages || []).map(message => {
+            if (!message || typeof message !== 'object') return null;
+            const payload = message.message && typeof message.message === 'object' ? message.message : message;
+            const author = payload.author || message.author || {};
+            let role = this.normalizeRole(author.role || author.type || payload.role || message.role);
+            if (role === 'system') return null;
+            if (!role) role = 'user';
+            const text = this.messageTextFromObject(payload);
+            if (!text) return null;
+            return { role, text, order: Number(payload.create_time || message.create_time || 0) };
+        }).filter(Boolean);
+    },
+    chatGptMessagesFromMapping(payload) {
+        const mapping = payload.mapping;
+        if (!mapping || typeof mapping !== 'object') return [];
+        let nodes;
+        let fromChain = false;
+        if (payload.current_node && mapping[payload.current_node]) {
+            fromChain = true;
+            const chain = [];
+            const seen = new Set();
+            let nodeId = payload.current_node;
+            while (nodeId && mapping[nodeId] && !seen.has(nodeId)) {
+                seen.add(nodeId);
+                chain.push(mapping[nodeId]);
+                nodeId = mapping[nodeId].parent;
+            }
+            nodes = chain.reverse();
+        } else {
+            nodes = Object.values(mapping);
+        }
+        const collected = [];
+        nodes.forEach((node, index) => {
+            if (!node || typeof node !== 'object') return;
+            const message = node.message && typeof node.message === 'object' ? node.message : node;
+            const author = message.author || node.author || {};
+            let role = this.normalizeRole(author.role || author.type || message.role);
+            if (role === 'system') return;
+            if (!role) role = 'user';
+            const text = this.messageTextFromObject(message);
+            if (!text) return;
+            collected.push({ role, text, order: Number(message.create_time || node.create_time || 0), index });
+        });
+        if (!fromChain) {
+            collected.sort((left, right) => (left.order - right.order) || (left.index - right.index));
+        }
+        const messages = [];
+        for (const item of collected) {
+            if (messages.length && messages[messages.length - 1].role === item.role && messages[messages.length - 1].text === item.text) continue;
+            messages.push({ role: item.role, text: item.text });
+        }
+        return messages;
     },
     parseChatgptPayload(data, fileName) {
         const results = [];
@@ -331,22 +422,7 @@ const app = {
         const walk = (node) => {
             if (!node || typeof node !== 'object') return;
             if (node.mapping && typeof node.mapping === 'object') {
-                const messageList = Object.values(node.mapping).map(item => {
-                    const message = item && (item.message || item);
-                    if (!message || typeof message !== 'object') return null;
-                    const author = message.author || item.author || {};
-                    const role = String(author.role || author.type || message.role || 'user').toLowerCase();
-                    const contentText = this.collectTextFromValue(message.content || message.text || message.parts || '');
-                    return contentText ? {
-                        role: role.includes('assistant') || role.includes('model') ? 'assistant' : 'user',
-                        text: contentText,
-                        order: Number(message.create_time || item.create_time || 0),
-                    } : null;
-                }).filter(Boolean);
-                if (messageList.some(message => message.order)) {
-                    messageList.sort((left, right) => left.order - right.order);
-                }
-                const messages = messageList.map(({ role, text }) => ({ role, text }));
+                const messages = this.chatGptMessagesFromMapping(node);
                 const assembled = messages.map(item => item.text).join('\n\n');
                 if (assembled) {
                     addConversation({
@@ -359,15 +435,7 @@ const app = {
                 return;
             }
             if (Array.isArray(node.messages)) {
-                const messages = node.messages.map(message => {
-                    if (!message || typeof message !== 'object') return null;
-                    const role = String(message.author?.role || message.role || 'user').toLowerCase();
-                    const contentText = this.collectTextFromValue(message.content || message.text || message.parts || '');
-                    return contentText ? {
-                        role: role.includes('assistant') || role.includes('model') ? 'assistant' : 'user',
-                        text: contentText,
-                    } : null;
-                }).filter(Boolean);
+                const messages = this.normalizeMessageList(node.messages).map(({ role, text }) => ({ role, text }));
                 const assembled = messages.map(item => item.text).join('\n\n');
                 if (assembled) {
                     addConversation({
@@ -407,23 +475,19 @@ const app = {
                 node.forEach(item => collectMatches(item));
                 return;
             }
-            if (node.messages && Array.isArray(node.messages)) {
-                const messageList = node.messages
-                    .map(msg => {
-                        if (!msg || typeof msg !== 'object') return null;
-                        const role = String(msg.role || msg.author?.role || msg.author || 'user');
-                        const text = this.collectTextFromValue(msg.text || msg.content || msg.parts || msg.value || msg.response || msg.prompt || '');
-                        if (!text) return null;
-                        return {
-                            role: role.toLowerCase().includes('model') || role.toLowerCase().includes('assistant') ? 'assistant' : 'user',
-                            text,
-                        };
-                    })
-                    .filter(Boolean);
+            let rawMessages = null;
+            for (const key of ['messages', 'turns', 'contents', 'history']) {
+                if (Array.isArray(node[key])) {
+                    rawMessages = node[key];
+                    break;
+                }
+            }
+            if (rawMessages) {
+                const messageList = this.normalizeMessageList(rawMessages).map(({ role, text }) => ({ role, text }));
                 if (messageList.length) {
                     const text = messageList.map(item => item.text).join('\n\n');
                     results.push({
-                        title: node.title || fileName || 'Gemini Export',
+                        title: node.title || node.name || fileName || 'Gemini Export',
                         source: 'Gemini',
                         text,
                         messages: messageList,
@@ -438,41 +502,76 @@ const app = {
         collectMatches(data);
         if (results.length) return results;
         const fallbackText = this.collectTextFromValue(data);
-        if (fallbackText) {
+        const label = String(fileName || '').toLowerCase();
+        const looksConversation = Boolean(data && typeof data === 'object' && (data.title || data.name)) || /(conversation|chat|export|gemini)/.test(label);
+        if (fallbackText && looksConversation) {
             return [{ title: fileName || 'Gemini Export', source: 'Gemini', text: fallbackText, messages: [{ role: 'user', text: fallbackText }], created_on: null, tags: {} }];
         }
         return [];
     },
+    geminiMessageRole(node) {
+        const hints = [
+            node.tagName || '',
+            node.getAttribute('data-message-author-role') || '',
+            node.getAttribute('aria-label') || '',
+            node.className && typeof node.className === 'string' ? node.className : '',
+        ].join(' ').toLowerCase();
+        if (/\b(assistant|model|response|bot)\b/.test(hints)) return 'assistant';
+        if (/\b(user|query|prompt|human)\b/.test(hints)) return 'user';
+        return '';
+    },
+    htmlDateFromDocument(doc) {
+        const node = doc.querySelector('meta[property="article:published_time"], meta[name="date"], meta[name="created"], time[datetime]');
+        if (!node) return null;
+        const raw = (node.getAttribute('content') || node.getAttribute('datetime') || '').trim();
+        if (!raw) return null;
+        const parsed = new Date(raw);
+        return Number.isNaN(parsed.getTime()) ? raw : parsed.toISOString().slice(0, 10);
+    },
     parseGeminiHtml(html, fileName) {
         const parser = new DOMParser();
         const doc = parser.parseFromString(html, 'text/html');
-        const articleSelector = 'article, [data-message-author-role], .message, .chat-message, .conversation, .msg';
-        const articleNodes = [...doc.querySelectorAll(articleSelector)].filter(node => !node.querySelector(articleSelector));
+        doc.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach(heading => {
+            if (/^(prompt|response|you said|gemini said|chatgpt said)$/i.test((heading.textContent || '').trim())) {
+                heading.remove();
+            }
+        });
+        const roleSelector = 'article, [data-message-author-role], .message, .chat-message, .msg, user-query, model-response, [class*="user-query"], [class*="model-response"]';
+        const candidates = [...doc.querySelectorAll(roleSelector)];
+        const roleBearing = candidates.filter(node => this.geminiMessageRole(node));
+        let articleNodes;
+        if (roleBearing.length) {
+            articleNodes = roleBearing.filter(node => !roleBearing.some(other => other !== node && node.contains(other)));
+        } else if (candidates.length) {
+            articleNodes = candidates.filter(node => !node.querySelector(roleSelector));
+        } else {
+            articleNodes = [...doc.querySelectorAll('p, li, pre')];
+        }
         const messages = [];
         articleNodes.forEach(node => {
-            const roleText = `${node.getAttribute('data-message-author-role') || ''} ${node.className || ''}`.toLowerCase();
-            const role = roleText.includes('model') || roleText.includes('assistant') ? 'assistant' : 'user';
-            const text = this.collectTextFromValue(node.textContent || node.innerText || '');
-            if (text) messages.push({ role, text });
+            let text = this.collectTextFromValue(node.textContent || node.innerText || '');
+            text = text.replace(/^(you said|gemini said|chatgpt said|prompt|response)\s*[:\-]\s*/i, '').trim();
+            if (!text) return;
+            const role = this.geminiMessageRole(node) || 'user';
+            if (messages.length && messages[messages.length - 1].role === role) {
+                messages[messages.length - 1].text = `${messages[messages.length - 1].text}\n${text}`.trim();
+            } else {
+                messages.push({ role, text });
+            }
         });
-        if (!messages.length) {
-            const paragraphs = [...doc.querySelectorAll('p, li, pre')];
-            paragraphs.forEach(node => {
-                const text = this.collectTextFromValue(node.textContent || node.innerText || '');
-                if (text) messages.push({ role: 'user', text });
-            });
-        }
+        const title = (doc.title || '').trim();
+        const createdOn = this.htmlDateFromDocument(doc);
         if (!messages.length) {
             const text = this.collectTextFromValue(doc.body?.textContent || html);
-            return [{ title: fileName || 'Gemini Export', source: 'Gemini', text, messages: [{ role: 'user', text }], created_on: null, tags: {} }];
+            return [{ title: title || fileName || 'Gemini Export', source: 'Gemini', text, messages: [{ role: 'user', text }], created_on: createdOn, tags: {} }];
         }
         const text = messages.map(item => item.text).join('\n\n');
-        return [{ title: doc.title || fileName || 'Gemini Export', source: 'Gemini', text, messages, created_on: null, tags: {} }];
+        return [{ title: title || fileName || 'Gemini Export', source: 'Gemini', text, messages, created_on: createdOn, tags: {} }];
     },
     collectTextFromValue(value) {
         if (!value) return '';
         if (typeof value === 'string') {
-            const cleaned = value.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+            const cleaned = value.replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
             return cleaned ? cleaned : '';
         }
         if (Array.isArray(value)) {
@@ -493,26 +592,6 @@ const app = {
             return nested.join('\n\n');
         }
         return String(value).trim();
-    },
-    async uploadChats(sourceType = null) {
-        const inputId = sourceType === 'ChatGPT' ? 'chatUploadChatGPT' : sourceType === 'Gemini' ? 'chatUploadGemini' : 'chatInput';
-        const input = document.getElementById(inputId);
-        if (!input || !input.files.length) return;
-        const formData = new FormData();
-        for (const file of input.files) {
-            formData.append('file', file);
-        }
-        if (sourceType) {
-            formData.append('source_type', sourceType);
-        }
-        formData.append('ollama_url', localStorage.getItem('ollamaUrl') || 'http://localhost:11434');
-        formData.append('ollama_model', localStorage.getItem('ollamaModel') || 'llama3.1');
-        document.getElementById('chatStatus').innerText = "⏳ Parsing...";
-        const data = await this.fetchJson('/api/upload_chats', { method: 'POST', body: formData });
-        document.getElementById('chatStatus').innerText = `✅ Processed ${data.count} chats.`;
-        input.value = '';
-        this.listChatFiles();
-        this.pollChats();
     },
     async loadChatMedia(chat) {
         const mediaList = Array.isArray(chat.media) ? chat.media : [];
@@ -600,96 +679,13 @@ const app = {
         }).join('');
     },
     async openChat(id, linkContext = null) {
-        const data = await this.fetchJson(`/api/chats/${encodeURIComponent(id)}`);
-        const mediaUrls = await this.loadChatMedia(data);
-        this.renderChatReader(data, mediaUrls, linkContext);
-        document.getElementById('chatReaderModal').style.display = 'flex';
-    },
-    async retagChats() {
-        document.getElementById('chatStatus').innerText = 'Recalculating tags...';
-        await this.fetchJson('/api/chats/retag', { method: 'POST' });
-        this.pollChats();
-    },
-    async loadTags() {
-        const list = document.getElementById('tagListEditor');
-        if (!list) return;
         try {
-            const data = await this.fetchJson('/api/tags');
-            const tags = Array.isArray(data.tags) ? data.tags : [];
-            list.innerHTML = tags.length ? tags.map(tag => {
-                const color = tag.color || '#60a5fa';
-                const name = tag.name || tag.id || 'Untitled';
-                return `
-                    <div class="tag-item">
-                        <span class="tag-pill" style="--tag-color:${color}; background:${color}18; border-color:${color};">${name}</span>
-                        <div class="tag-actions">
-                            <button class="btn outline small" type="button" onclick="app.renameTag('${tag.id}')">Rename</button>
-                            <button class="btn outline small danger" type="button" onclick="app.deleteTag('${tag.id}')">Delete</button>
-                        </div>
-                    </div>
-                `;
-            }).join('') : '<div class="muted">No tags defined yet.</div>';
+            const data = await this.fetchJson(`/api/chats/${encodeURIComponent(id)}`);
+            const mediaUrls = await this.loadChatMedia(data);
+            this.renderChatReader(data, mediaUrls, linkContext);
+            document.getElementById('chatReaderModal').style.display = 'flex';
         } catch (error) {
-            list.innerHTML = '<div class="muted">Unable to load tag list.</div>';
-        }
-    },
-    async addTag() {
-        const nameInput = document.getElementById('tagNameInput');
-        const colorInput = document.getElementById('tagColorInput');
-        const name = nameInput?.value.trim();
-        if (!name) {
-            alert('Tag name is required.');
-            return;
-        }
-        const payload = { name, color: colorInput?.value || '#60a5fa' };
-        try {
-            const data = await this.fetchJson('/api/tags', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-            nameInput.value = '';
-            colorInput.value = '#60a5fa';
-            await this.loadTags();
-            return;
-        } catch (error) {
-            alert(error.message || 'Unable to add tag.');
-            return;
-        }
-        nameInput.value = '';
-        colorInput.value = '#60a5fa';
-        await this.loadTags();
-    },
-    async deleteTag(tagId) {
-        if (!tagId || !confirm('Delete this tag from the shared taxonomy?')) return;
-        try {
-            await this.fetchJson(`/api/tags/${encodeURIComponent(tagId)}`, { method: 'DELETE' });
-            await this.loadTags();
-        } catch (error) {
-            alert(error.message || 'Unable to delete tag.');
-        }
-    },
-    async renameTag(tagId) {
-        if (!tagId) return;
-        const data = await this.fetchJson('/api/tags');
-        const tag = (data.tags || []).find(item => String(item.id) === String(tagId));
-        if (!tag) return;
-        const updatedName = window.prompt('Rename tag', tag.name || tag.id || '');
-        if (updatedName === null) return;
-        const name = updatedName.trim();
-        if (!name) {
-            alert('Tag name is required.');
-            return;
-        }
-        try {
-            await this.fetchJson(`/api/tags/${encodeURIComponent(tagId)}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name, color: tag.color || '#60a5fa' })
-            });
-            await this.loadTags();
-        } catch (error) {
-            alert(error.message || 'Unable to rename tag.');
+            alert(`Unable to open this conversation: ${error.message || error}`);
         }
     },
     async loadSettings() {
@@ -742,7 +738,7 @@ const app = {
         try {
             const data = await this.fetchJson(`/api/ollama/models?url=${encodeURIComponent(url)}`);
             const models = Array.isArray(data.models) && data.models.length ? data.models : ['llama3.1'];
-            select.innerHTML = models.map(model => `<option value="${model}">${model}</option>`).join('');
+            select.innerHTML = models.map(model => `<option value="${this.escape(model)}">${this.escape(model)}</option>`).join('');
             const chosen = models.includes(savedModel) ? savedModel : models[0];
             select.value = chosen;
             localStorage.setItem('ollamaModel', chosen);
@@ -771,7 +767,6 @@ const app = {
         m.style.display = isHidden ? 'flex' : 'none';
         if (isHidden) {
             await this.refreshOllamaModels();
-            await this.loadTags();
         }
     },
     async saveSettings() {
@@ -831,19 +826,33 @@ const app = {
         const name = document.getElementById('newTagName').value.trim();
         const color = document.getElementById('newTagColor').value;
         if (!name) return;
-        await this.fetchJson('/api/tags', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({name, color}) });
-        document.getElementById('newTagName').value = '';
-        await this.refreshTagEditor();
+        try {
+            await this.fetchJson('/api/tags', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({name, color}) });
+            document.getElementById('newTagName').value = '';
+            await this.refreshTagEditor();
+        } catch (error) {
+            alert(error.message || 'Unable to create the tag.');
+        }
     },
     async updateTag(id, row) {
         const name = row.querySelector('[data-role="name"]').value.trim();
         const color = row.querySelector('[data-role="color"]').value;
-        await this.fetchJson(`/api/tags/${encodeURIComponent(id)}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({name, color}) });
-        await this.refreshTagEditor();
+        try {
+            await this.fetchJson(`/api/tags/${encodeURIComponent(id)}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({name, color}) });
+            await this.refreshTagEditor();
+        } catch (error) {
+            alert(error.message || 'Unable to update the tag.');
+        }
     },
     async deleteTag(id) {
-        await this.fetchJson(`/api/tags/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        await this.refreshTagEditor();
+        if (!id || !confirm('Delete this tag from the shared taxonomy?')) return;
+        try {
+            await this.fetchJson(`/api/tags/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            await this.refreshTagEditor();
+            await this.pollChats();
+        } catch (error) {
+            alert(error.message || 'Unable to delete the tag.');
+        }
     },
     async scanRepos() {
         const token = localStorage.getItem('ghToken');
@@ -851,13 +860,17 @@ const app = {
         const url = localStorage.getItem('ollamaUrl') || 'http://localhost:11434';
         const model = localStorage.getItem('ollamaModel') || 'llama3.1';
         document.getElementById('repoStatus').innerText = "Listing repositories...";
-        const data = await this.fetchJson('/api/github/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({token, ollama_url: url, ollama_model: model}) });
-        if (data.repos) {
-            this.renderRepoProgress(data);
-            this.renderRepos(data.repos, 'repoContainer');
-            this.renderRepos(data.repos.filter(repo => repo.status === 'ready' || Object.keys(repo.tags || {}).length), 'layaContainer');
+        try {
+            const data = await this.fetchJson('/api/github/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({token, ollama_url: url, ollama_model: model}) });
+            if (data.repos) {
+                this.renderRepoProgress(data);
+                this.renderRepos(data.repos, 'repoContainer');
+                this.renderRepos(data.repos.filter(repo => repo.status === 'ready' || Object.keys(repo.tags || {}).length), 'layaContainer');
+            }
+            document.getElementById('repoStatus').innerText = data.error || '';
+        } catch (error) {
+            document.getElementById('repoStatus').innerText = `⚠️ ${error.message || 'Unable to sync repositories.'}`;
         }
-        document.getElementById('repoStatus').innerText = data.error || '';
     },
     async uploadChats(sourceType = null) {
         const inputId = sourceType === 'ChatGPT' ? 'chatUploadChatGPT' : sourceType === 'Gemini' ? 'chatUploadGemini' : 'chatInput';
@@ -873,11 +886,15 @@ const app = {
         formData.append('ollama_url', localStorage.getItem('ollamaUrl') || 'http://localhost:11434');
         formData.append('ollama_model', localStorage.getItem('ollamaModel') || 'llama3.1');
         document.getElementById('chatStatus').innerText = "⏳ Parsing...";
-        const data = await this.fetchJson('/api/upload_chats', { method: 'POST', body: formData });
-        document.getElementById('chatStatus').innerText = `✅ Processed ${data.count} chats.`;
-        input.value = '';
-        this.listChatFiles();
-        this.pollChats();
+        try {
+            const data = await this.fetchJson('/api/upload_chats', { method: 'POST', body: formData });
+            document.getElementById('chatStatus').innerText = `✅ Processed ${data.count} chats.`;
+            input.value = '';
+            await this.listChatFiles();
+            await this.pollChats();
+        } catch (error) {
+            document.getElementById('chatStatus').innerText = `⚠️ ${error.message || 'Unable to process the chat export.'}`;
+        }
     },
     async listChatFiles() {
         const data = await this.fetchJson('/api/chat_files');
@@ -890,25 +907,47 @@ const app = {
             <div class="file-item">
                 <span>${this.escape(file.name)}</span>
                 <small>${this.escape(file.uploaded_at)}</small>
-                <button class="btn outline" onclick="app.deleteChatFile('${this.escape(file.name)}')">Delete</button>
+                <button class="btn outline" data-file="${this.escape(file.name)}">Delete</button>
             </div>
         `).join('');
+        list.querySelectorAll('[data-file]').forEach(button => {
+            button.addEventListener('click', () => this.deleteChatFile(button.dataset.file));
+        });
     },
     async submitAssign(action) {
         const tag_ids = [...document.querySelectorAll('#assignTagList input:checked')].map(input => input.value);
         const body = {action, tag_ids, repo_ids: [], chat_ids: []};
         if (this.assignTarget === 'repos') body.repo_ids = [...this.selectedRepos];
         else body.chat_ids = [...this.selectedChats];
-        await this.fetchJson('/api/tags/assign', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+        try {
+            await this.fetchJson('/api/tags/assign', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+        } catch (error) {
+            alert(error.message || 'Unable to update tag assignments.');
+            return;
+        }
         document.getElementById('assignModal').style.display = 'none';
+        if (this.assignTarget === 'repos') {
+            this.selectedRepos.clear();
+            this.updateBulk('repos');
+        } else {
+            this.selectedChats.clear();
+            this.updateBulk('chats');
+        }
         this.pollData();
         this.pollChats();
     },
     async deleteChatFile(name) {
-        const data = await this.fetchJson(`/api/chat_files/${encodeURIComponent(name)}`, { method: 'DELETE' });
-        if (data.status === 'success') {
+        if (!name || !confirm(`Remove ${name} and its conversations from this session?`)) return;
+        try {
+            const data = await this.fetchJson(`/api/chat_files/${encodeURIComponent(name)}`, { method: 'DELETE' });
             document.getElementById('chatStatus').innerText = `🗑️ Removed ${data.removed}.`;
-            this.listChatFiles();
+            this.selectedChats.clear();
+            this.updateBulk('chats');
+            await this.listChatFiles();
+            await this.pollChats();
+            await this.pollData();
+        } catch (error) {
+            document.getElementById('chatStatus').innerText = `⚠️ ${error.message || 'Unable to remove the chat file.'}`;
         }
     },
     async pollData() {
@@ -959,21 +998,25 @@ const app = {
     async linkConversations() {
         const status = document.getElementById('repoStatus');
         status.innerText = 'Linking conversations...';
-        const data = await this.fetchJson('/api/link_chats', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                ollama_url: localStorage.getItem('ollamaUrl') || 'http://localhost:11434',
-                ollama_model: localStorage.getItem('ollamaModel') || 'llama3.1',
-            }),
-        });
-        if (data.error) {
-            status.innerText = data.error;
-            return;
+        try {
+            const data = await this.fetchJson('/api/link_chats', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({
+                    ollama_url: localStorage.getItem('ollamaUrl') || 'http://localhost:11434',
+                    ollama_model: localStorage.getItem('ollamaModel') || 'llama3.1',
+                }),
+            });
+            if (data.error) {
+                status.innerText = data.error;
+                return;
+            }
+            status.innerText = 'Linking conversations...';
+            this.renderLinkProgress(data);
+            this.renderRepos(data.repos || []);
+        } catch (error) {
+            status.innerText = `⚠️ ${error.message || 'Unable to start the conversation link pass.'}`;
         }
-        status.innerText = 'Linking conversations...';
-        this.renderLinkProgress(data);
-        this.renderRepos(data.repos || []);
     },
     renderRepos(repos, containerId = 'repoContainer') {
         const c = document.getElementById(containerId);
@@ -1034,6 +1077,7 @@ const app = {
     },
     openLinks(repoId) {
         this.linkRepoId = String(repoId);
+        this.linkRenderSignature = null;
         this.renderLinkList(this.linkRepoId);
         document.getElementById('linkModal').style.display = 'flex';
     },
@@ -1041,14 +1085,12 @@ const app = {
         const repo = this.repoMap[String(repoId)];
         const title = document.getElementById('linkModalTitle');
         const list = document.getElementById('linkList');
-        if (!repo) {
-            title.textContent = 'Linked conversations';
-            list.innerHTML = '<div class="muted">No conversations linked.</div>';
-            return;
-        }
-        const name = (repo.name || '').split('/').pop() || repo.name || 'Repository';
-        title.textContent = `Linked conversations · ${name}`;
-        const links = repo.linked_chats || [];
+        const name = repo ? ((repo.name || '').split('/').pop() || repo.name || 'Repository') : '';
+        title.textContent = repo ? `Linked conversations · ${name}` : 'Linked conversations';
+        const links = repo && Array.isArray(repo.linked_chats) ? repo.linked_chats : [];
+        const signature = `${repoId}|${JSON.stringify(links)}`;
+        if (this.linkRenderSignature === signature) return;
+        this.linkRenderSignature = signature;
         if (!links.length) {
             list.innerHTML = '<div class="muted">No conversations linked.</div>';
             return;
@@ -1067,26 +1109,39 @@ const app = {
                 </div>
             </div>
         `).join('');
-        list.querySelectorAll('.link-row').forEach(row => {
-            const fingerprint = row.dataset.fingerprint;
-            const link = links.find(item => item.fingerprint === fingerprint);
-            row.querySelector('[data-action="open"]').addEventListener('click', () => {
-                if (link && link.chat_id) this.openChat(link.chat_id, link);
+        if (!this.linkListBound) {
+            this.linkListBound = true;
+            list.addEventListener('click', event => {
+                const button = event.target.closest('[data-action]');
+                if (!button) return;
+                const row = button.closest('.link-row');
+                if (!row) return;
+                const fingerprint = row.dataset.fingerprint;
+                const currentRepo = this.repoMap[String(this.linkRepoId)];
+                const link = (currentRepo && (currentRepo.linked_chats || [])).find(item => item.fingerprint === fingerprint);
+                const action = button.dataset.action;
+                if (action === 'open') {
+                    if (link && link.chat_id) this.openChat(link.chat_id, link);
+                } else if (action === 'pin') {
+                    this.updateLink(fingerprint, link && link.pinned ? 'unpin' : 'pin');
+                } else if (action === 'unlink') {
+                    this.updateLink(fingerprint, 'unlink');
+                }
             });
-            row.querySelector('[data-action="pin"]').addEventListener('click', () => {
-                this.updateLink(fingerprint, link && link.pinned ? 'unpin' : 'pin');
-            });
-            row.querySelector('[data-action="unlink"]').addEventListener('click', () => this.updateLink(fingerprint, 'unlink'));
-        });
+        }
     },
     async updateLink(fingerprint, action) {
         if (!this.linkRepoId || !fingerprint) return;
-        await this.fetchJson(`/api/repos/${encodeURIComponent(this.linkRepoId)}/links/${encodeURIComponent(fingerprint)}`, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({action}),
-        });
-        await this.pollData();
+        try {
+            await this.fetchJson(`/api/repos/${encodeURIComponent(this.linkRepoId)}/links/${encodeURIComponent(fingerprint)}`, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({action}),
+            });
+            await this.pollData();
+        } catch (error) {
+            alert(error.message || 'Unable to update this conversation link.');
+        }
     },
     visibleTags(entity) {
         const threshold = (Number(this.confidence) || 0) / 100;
@@ -1096,7 +1151,9 @@ const app = {
             names.add(tag ? tag.name : id);
         });
         Object.entries(entity.tags || {}).forEach(([name, score]) => {
-            if (Number(score) >= threshold) names.add(name);
+            if (Number(score) < threshold) return;
+            const known = this.tags.length ? this.tags.some(tag => tag.name === name || tag.id === name) : true;
+            if (known) names.add(name);
         });
         (entity.visible_tags || entity.tag_names || []).forEach(name => names.add(name));
         return [...names];
@@ -1117,19 +1174,28 @@ const app = {
     },
     async openAssign(kind) {
         this.assignTarget = kind;
-        await this.refreshTagEditor();
-        const list = document.getElementById('assignTagList');
-        list.innerHTML = this.tags.map(tag => `
-            <label class="tag-editor-row"><input type="checkbox" value="${tag.id}"> <span>${this.escape(tag.name)}</span></label>
-        `).join('');
+        try {
+            await this.refreshTagEditor();
+            const list = document.getElementById('assignTagList');
+            list.innerHTML = this.tags.map(tag => `
+                <label class="tag-editor-row"><input type="checkbox" value="${tag.id}"> <span>${this.escape(tag.name)}</span></label>
+            `).join('');
+            document.getElementById('assignModal').style.display = 'flex';
+        } catch (error) {
+            alert(error.message || 'Unable to load the tag list.');
+        }
     },
     async pollChats() {
-        const data = await this.fetchJson('/api/chats/overview');
-        this.renderChatProgress(data);
-        this.renderChatSummary(data);
-        this.renderHeatmap(data.heatmap || []);
-        this.renderTagStats(data.tag_counts || []);
-        this.renderChatList(data.chats || []);
+        try {
+            const data = await this.fetchJson('/api/chats/overview');
+            this.renderChatProgress(data);
+            this.renderChatSummary(data);
+            this.renderHeatmap(data.heatmap || []);
+            this.renderTagStats(data.tag_counts || []);
+            this.renderChatList(data.chats || []);
+        } catch (error) {
+            console.warn('Unable to refresh chat corpus:', error.message || error);
+        }
     },
     renderChatProgress(data) {
         const block = document.getElementById('chatProgress');
@@ -1156,9 +1222,12 @@ const app = {
             return;
         }
         const max = Math.max(1, ...days.map(day => day.count));
-        host.innerHTML = days.map(day => {
+        const firstDate = new Date(`${days[0].date}T00:00:00Z`);
+        const leading = Number.isNaN(firstDate.getTime()) ? 0 : firstDate.getUTCDay();
+        const blanks = Array.from({ length: leading }, () => '<span class="heat-cell empty" aria-hidden="true"></span>').join('');
+        host.innerHTML = blanks + days.map(day => {
             const level = day.count === 0 ? 0 : Math.min(4, Math.ceil((day.count / max) * 4));
-            return `<span class="heat-cell level-${level}" title="${day.date}: ${day.count}"></span>`;
+            return `<span class="heat-cell level-${level}" title="${this.escape(day.date)}: ${day.count}" aria-label="${this.escape(day.date)}: ${day.count} conversations"></span>`;
         }).join('');
     },
     renderTagStats(counts) {
@@ -1207,16 +1276,26 @@ const app = {
         });
     },
     async retagChats() {
-        document.getElementById('chatStatus').innerText = 'Recalculating tags...';
-        await this.fetchJson('/api/chats/retag', { method: 'POST' });
-        this.pollChats();
+        const status = document.getElementById('chatStatus');
+        status.innerText = 'Recalculating tags...';
+        try {
+            await this.fetchJson('/api/chats/retag', { method: 'POST' });
+            await this.pollChats();
+        } catch (error) {
+            status.innerText = `⚠️ ${error.message || 'Unable to retag conversations.'}`;
+        }
     },
     async generateTimeTravel(repoId, event) {
         const btn = event.currentTarget; const originalText = btn.innerText; btn.innerText = "⏳ Generating...";
-        const data = await this.fetchJson(`/api/time_travel/${repoId}`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({token: localStorage.getItem('ghToken')}) });
-        document.getElementById('ttPromptArea').value = data.prompt;
-        document.getElementById('ttModal').style.display = 'flex';
-        btn.innerText = originalText;
+        try {
+            const data = await this.fetchJson(`/api/time_travel/${repoId}`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({token: localStorage.getItem('ghToken')}) });
+            document.getElementById('ttPromptArea').value = data.prompt;
+            document.getElementById('ttModal').style.display = 'flex';
+        } catch (error) {
+            alert(`Unable to build the Time Travel prompt: ${error.message || error}`);
+        } finally {
+            btn.innerText = originalText;
+        }
     },
     copyPrompt() {
         const text = document.getElementById('ttPromptArea'); text.select(); document.execCommand('copy');

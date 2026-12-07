@@ -564,8 +564,9 @@ h1 {
 .badge.status-pending, .badge.status-analyzing { background: rgba(246, 183, 93, 0.16); color: var(--warning); }
 .badge.status-ready { background: rgba(56, 211, 159, 0.16); color: var(--success); }
 .badge.status-error { background: rgba(255, 107, 122, 0.16); color: var(--danger); }
-.heatmap { display: flex; flex-wrap: wrap; gap: 3px; margin: 12px 0; }
+.heatmap { display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 12px); gap: 3px; margin: 12px 0; overflow-x: auto; padding-bottom: 4px; }
 .heat-cell { width: 12px; height: 12px; border-radius: 2px; background: rgba(148, 163, 184, 0.18); }
+.heat-cell.empty { background: transparent; }
 .heat-cell.level-1 { background: #1f4d32; }
 .heat-cell.level-2 { background: #2f8f4e; }
 .heat-cell.level-3 { background: #3dcc6a; }
@@ -580,6 +581,7 @@ h1 {
 .reader-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
 .reader-text { max-height: 420px; overflow: auto; white-space: pre-wrap; background: rgba(6, 11, 18, 0.75); padding: 14px; border-radius: 12px; border: 1px solid rgba(148, 163, 184, 0.12); }
 .reader-modal { width: 860px; max-width: 95%; }
+#chatReaderModal { z-index: 60; }
 .message-thread { display: flex; flex-direction: column; gap: 14px; }
 .message-row { display: flex; flex-direction: column; gap: 8px; }
 .message-row.user { align-items: flex-end; }

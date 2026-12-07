@@ -379,6 +379,174 @@ class ChatAnalyzerTests(unittest.TestCase):
         repo = state.repos[0]
         self.assertTrue(any('hate this part' in item.lower() or 'quick hack' in item.lower() for item in repo.get('smells', [])))
 
+    def test_chatgpt_mapping_uses_active_branch_and_skips_system_messages(self):
+        payload = [{
+            "title": "Deployment timeout fix",
+            "create_time": 1700000000,
+            "current_node": "active-assistant",
+            "mapping": {
+                "root": {"id": "root", "parent": None, "children": ["system"]},
+                "system": {
+                    "id": "system",
+                    "parent": "root",
+                    "message": {
+                        "author": {"role": "system"},
+                        "content": {"parts": ["You are a helpful assistant."]},
+                        "create_time": None,
+                    },
+                },
+                "user": {
+                    "id": "user",
+                    "parent": "system",
+                    "message": {
+                        "author": {"role": "user"},
+                        "content": {"parts": ["The deployment timeout is too short."]},
+                        "create_time": 1700000010,
+                    },
+                },
+                "old-assistant": {
+                    "id": "old-assistant",
+                    "parent": "user",
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "content": {"parts": ["Restart the container."]},
+                        "create_time": 1700000012,
+                    },
+                },
+                "active-user": {
+                    "id": "active-user",
+                    "parent": "user",
+                    "message": {
+                        "author": {"role": "user"},
+                        "content": {"parts": ["That did not work, show the docker config."]},
+                        "create_time": 1700000015,
+                    },
+                },
+                "active-assistant": {
+                    "id": "active-assistant",
+                    "parent": "active-user",
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "content": {"parts": ["Increase the health check timeout in docker-compose."]},
+                        "create_time": 1700000020,
+                    },
+                },
+            },
+        }]
+
+        with patch("app.LLMService.ask", side_effect=[
+            "SOLVED",
+            '{"title":"Deployment Timeout Fix Plan","summary":"The deployment timeout was raised.","language":"en"}',
+        ]):
+            conversations = ChatAnalyzer.parse_and_analyze(__import__('json').dumps(payload), "http://localhost:11434", "llama3.1")
+
+        self.assertEqual([message["role"] for message in conversations[0]["messages"]], ["user", "user", "assistant"])
+        self.assertNotIn("helpful assistant", conversations[0]["text"])
+        self.assertNotIn("Restart the container", conversations[0]["text"])
+        self.assertIn("Increase the health check timeout", conversations[0]["text"])
+
+    def test_gemini_html_assigns_user_and_assistant_roles(self):
+        html = """
+        <html><head><title>Deployment timeout</title><meta name="date" content="2024-05-06"></head><body>
+          <div class="conversation-container">
+            <div class="user-query"><div class="message"><p>My flask deployment timeout fails.</p></div></div>
+            <div class="model-response"><div class="message"><p>Set a longer timeout and validate health checks.</p></div></div>
+          </div>
+        </body></html>
+        """
+        with patch("app.LLMService.ask", side_effect=[
+            "SOLVED",
+            '{"title":"Flask Deployment Timeout Plan","summary":"The deployment timeout needs a longer value.","language":"en"}',
+        ]):
+            conversations = ChatAnalyzer.parse_and_analyze(html, "http://localhost:11434", "llama3.1")
+
+        self.assertEqual([message["role"] for message in conversations[0]["messages"]], ["user", "assistant"])
+        self.assertEqual(conversations[0]["messages"][1]["text"], "Set a longer timeout and validate health checks.")
+        self.assertEqual(conversations[0]["created_on"], "2024-05-06")
+
+    def test_gemini_json_turns_are_parsed_with_roles(self):
+        payload = {
+            "title": "Turns export",
+            "turns": [
+                {"role": "user", "parts": ["The deployment timeout is too short."]},
+                {"role": "model", "parts": ["Increase the health check timeout."]},
+            ],
+        }
+        with patch("app.LLMService.ask", side_effect=[
+            "SOLVED",
+            '{"title":"Deployment Timeout Turn Plan","summary":"Raise the health check timeout.","language":"en"}',
+        ]):
+            conversations = ChatAnalyzer.parse_and_analyze(__import__('json').dumps(payload), "http://localhost:11434", "llama3.1")
+
+        self.assertEqual([message["role"] for message in conversations[0]["messages"]], ["user", "assistant"])
+        self.assertIn("health check timeout", conversations[0]["text"])
+
+    def test_closure_classification_accepts_verbose_model_output(self):
+        with patch("app.LLMService.ask", return_value="The conversation was solved."):
+            self.assertEqual(ChatAnalyzer._classify_closure("text", "http://localhost:11434", "llama3.1"), "SOLVED")
+        with patch("app.LLMService.ask", return_value="timeout."):
+            self.assertEqual(ChatAnalyzer._classify_closure("text", "http://localhost:11434", "llama3.1"), "TIMEOUT")
+        with patch("app.LLMService.ask", return_value="The AI gave bad context (CONTEXT LOST)."):
+            self.assertEqual(ChatAnalyzer._classify_closure("text", "http://localhost:11434", "llama3.1"), "CONTEXT_LOST")
+
+    def test_cache_size_setting_accepts_smaller_bound(self):
+        previous = state.settings.get('cache_size')
+        try:
+            with app.test_client() as client:
+                response = client.post("/api/settings", json={"cache_size": 1})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(state.settings["cache_size"], 1)
+            self.assertEqual(state.repo_cache.capacity, 1)
+        finally:
+            state.settings['cache_size'] = previous
+            state.repo_cache.set_capacity(previous or 5)
+
+    def test_readme_excerpt_uses_full_name_zip_cache_key(self):
+        zip_bytes = io.BytesIO()
+        with zipfile.ZipFile(zip_bytes, 'w') as archive:
+            archive.writestr('README.md', 'Behavior documented in the readme.')
+        state.repo_cache.put('octo/demo', zip_bytes.getvalue())
+        try:
+            self.assertIn('Behavior documented', ChatLinker.readme_excerpt({'name': 'demo', 'full_name': 'octo/demo'}))
+        finally:
+            state.repo_cache.cache.clear()
+
+    def test_reimport_preserves_manual_chat_assignments(self):
+        previous_conversations = list(state.conversations)
+        previous_assignments = state.tag_assignments
+        old_chat = {
+            'id': 'old-chat',
+            'source_file': 'export.json',
+            'title': 'Stopped halfway through invoice',
+            'created_on': '2024-01-01',
+            'text': 'The invoice webhook is unfinished.',
+        }
+        new_chat = dict(old_chat, id='new-chat')
+        state.conversations = [old_chat]
+        state.tag_assignments = {'repos': {}, 'chats': {'old-chat': ['backend']}}
+        try:
+            state.replace_source_conversations('export.json', [new_chat])
+            self.assertEqual([chat['id'] for chat in state.conversations], ['new-chat'])
+            self.assertEqual(state.tag_assignments['chats'], {'new-chat': ['backend']})
+        finally:
+            state.conversations = previous_conversations
+            state.tag_assignments = previous_assignments
+
+    def test_delete_chat_file_preserves_names_with_spaces(self):
+        previous_files = list(state.chat_files)
+        previous_conversations = list(state.conversations)
+        state.chat_files = [{'name': 'my export', 'type': 'ChatGPT', 'size': 0, 'uploaded_at': 'now'}]
+        state.conversations = [{'id': 'chat-1', 'source_file': 'my export', 'title': 'Chat', 'text': 'body'}]
+        try:
+            with app.test_client() as client:
+                response = client.delete('/api/chat_files/my%20export')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()['removed'], 'my export')
+            self.assertEqual(state.conversations, [])
+        finally:
+            state.chat_files = previous_files
+            state.conversations = previous_conversations
+
     def test_settings_modal_does_not_repeat_tag_editor_controls(self):
         with app.test_client() as client:
             response = client.get('/')
@@ -660,6 +828,32 @@ class ChatLinkerTests(unittest.TestCase):
         self.assertTrue(pinned.get_json()['repo']['linked_chats'][0]['pinned'])
         self.assertEqual(unlinked.get_json()['repo']['linked_chats'], [])
         self.assertEqual(opened_again.get_json()['text'], chat['text'])
+
+    @patch("app.state.flush_scan_cache")
+    def test_link_run_failure_clears_progress(self, _flush):
+        repo = self._repo()
+        state.repos = [repo]
+        state.conversations = [self._good_chat()]
+        previous_generation = state.link_generation
+        state.link_generation = 5
+        state.link_in_progress = True
+        state.link_total = 1
+        state.link_done = 0
+        try:
+            with patch.object(ChatLinker, 'propose_links', side_effect=RuntimeError('llm exploded')):
+                ChatLinker().run(5)
+            self.assertFalse(state.link_in_progress)
+            self.assertEqual(state.link_done, 1)
+        finally:
+            state.link_generation = previous_generation
+            state.link_in_progress = False
+
+    def test_link_reason_parses_fenced_json_and_keeps_one_sentence(self):
+        decision = ChatLinker.parse_decision(
+            '```json\n{"match": 0.82, "reason": "The invoice webhook is unfinished. It still needs a retry."}\n```'
+        )
+        self.assertEqual(decision['match'], 0.82)
+        self.assertEqual(decision['reason'], 'The invoice webhook is unfinished.')
 
     def test_time_travel_quotes_linked_chats_only(self):
         good = self._good_chat()
