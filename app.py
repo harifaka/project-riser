@@ -1714,7 +1714,7 @@ def _discover_github_repos(user, scopes):
 
     def owned():
         return user.get_repos(
-            affiliation='owner', type='all', sort='updated', direction='desc'
+            affiliation='owner', sort='updated', direction='desc'
         )
 
     if 'public' in scopes or 'private' in scopes:
@@ -1725,13 +1725,13 @@ def _discover_github_repos(user, scopes):
     if 'organizations' in scopes:
         add(
             user.get_repos(
-                affiliation='organization_member', type='all', sort='updated', direction='desc'
+                affiliation='organization_member', sort='updated', direction='desc'
             )
         )
     if 'shared' in scopes:
         add(
             user.get_repos(
-                affiliation='collaborator', type='all', sort='updated', direction='desc'
+                affiliation='collaborator', sort='updated', direction='desc'
             )
         )
     return discovered

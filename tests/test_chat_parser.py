@@ -284,13 +284,13 @@ class ChatAnalyzerTests(unittest.TestCase):
         self.assertEqual(payload["repos"][0]["full_name"], "octo/beta")
         self.assertEqual(payload["repos"][1]["full_name"], "octo/alpha")
         user.get_repos.assert_any_call(
-            affiliation="owner", type="all", sort="updated", direction="desc"
+            affiliation="owner", sort="updated", direction="desc"
         )
         user.get_repos.assert_any_call(
-            affiliation="organization_member", type="all", sort="updated", direction="desc"
+            affiliation="organization_member", sort="updated", direction="desc"
         )
         user.get_repos.assert_any_call(
-            affiliation="collaborator", type="all", sort="updated", direction="desc"
+            affiliation="collaborator", sort="updated", direction="desc"
         )
 
     @patch("app.requests.post")
