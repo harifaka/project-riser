@@ -41,11 +41,23 @@ Project Riser is a privacy-first local tool for:
 
 The system deliberately avoids persisting raw ZIP bytes, full chat bodies, or generated output files in the repository. It keeps the heavy operational state in RAM and stores a compact JSON cache containing repo metadata, tag definitions, and settings.
 
+## Dual mode
+
+Project Riser runs in two modes selected by `APP_MODE`:
+
+- **`local`** (default) — the original single-user, PAT-based, JSON-cache workflow.
+- **`saas`** — multi-tenant, production mode: PostgreSQL (with `pgvector`) persistence,
+  GitHub OAuth (`repo` scope), token-only admin login, embedding-based tagging via
+  `bge-m3`, hybrid chat search, a database-backed job queue, and Cloudflare-safe
+  chunked uploads. Deploy through cloud-zephyr with `provisionLocalPostgres: true`;
+  see `.env.example` for the environment variables.
+
 ## How it works
 
 The app uses a dual-engine model:
 - Laya / System 1: tag scoring over the user-managed taxonomy for repos and chats
-- Ollama / System 2: summaries, mood, effort, and closure logic for the local analysis pipeline
+  (in `saas` mode this is replaced by `bge-m3` embedding cosine similarity)
+- Ollama or DeepSeek / System 2: summaries, mood, effort, and closure logic for the analysis pipeline
 
 Repository sync lists every repo card before any ZIP download. A content hash of `pushed_at`, size, and repo id, plus a fingerprint of the tag list, decides whether a card is reused from `data/scan_cache.json`. Only changed repos are analyzed, a few at a time, in memory. The header shows a percent complete, and a scan log records which Laya backend is in use. Cards stay in place, so Time Travel and tag selection keep working while other repos are still running. Disk writes of the analysis snapshot are batched.
 

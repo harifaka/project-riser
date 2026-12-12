@@ -33,6 +33,10 @@ class ChatAnalyzerTests(unittest.TestCase):
         state.settings['laya_backend'] = 'keyword'
         state.conversations = []
         state.chat_retag_in_progress = False
+        # Isolate the LLM URL-resolution and failure-cooldown caches between
+        # tests; otherwise one test's cached result leaks into the next.
+        LLMService._resolve_cache.clear()
+        LLMService._failure_until.clear()
 
     def tearDown(self):
         if self._tags_backup is None:

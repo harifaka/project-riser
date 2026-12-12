@@ -1,6 +1,8 @@
 ﻿import os
 import json
 import uuid
+import secrets
+import functools
 import datetime
 import hashlib
 import threading
@@ -15,13 +17,32 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from flask import Flask, render_template, request, jsonify
+from flask import (
+    Flask,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
 from github import Github
 from werkzeug.utils import secure_filename
+
+from riser import auth as riser_auth
+from riser import config as riser_config
+from riser import jobs as riser_jobs
+from riser import pg as riser_pg
+from riser import store as riser_store
+from riser import tagging as riser_tagging
+from riser.embeddings import get_embedding_service
 
 app = Flask(__name__)
 app.config['UPLOAD_FOLDER'] = 'uploads'
 app.config['OUTPUT_FOLDER'] = 'output'
+app.config['MAX_CONTENT_LENGTH'] = 64 * 1024 * 1024  # chunked uploads stay far below this
+app.secret_key = riser_config.SECRET_KEY or os.urandom(24).hex()
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / 'data'
 DATA_DIR.mkdir(exist_ok=True)
@@ -509,7 +530,162 @@ def chat_overview_payload():
         }
 
 
-state = StateManager()
+# ---------------------------------------------------------------------------
+# SaaS multi-tenant state.
+#
+# In ``saas`` mode the global ``state`` becomes a dispatcher that forwards every
+# attribute to the *current user's* ``SaaSState``. The current user is set per
+# request (Flask session) and per background job (worker thread), so every
+# read/write of repos, chats, tags and assignments is strictly user-scoped.
+# ---------------------------------------------------------------------------
+_current_user_local = threading.local()
+
+
+def set_current_user(user_id):
+    _current_user_local.user_id = user_id
+
+
+def get_current_user():
+    return getattr(_current_user_local, "user_id", None)
+
+
+class ScopedFIFOCache:
+    """RAM-only ZIP cache, keyed per tenant so a repo name never leaks across users."""
+
+    def __init__(self, capacity=5, scope_getter=None):
+        self._cache = FIFOCache(capacity)
+        self._scope = scope_getter or (lambda: 0)
+
+    def set_capacity(self, new_capacity):
+        self._cache.set_capacity(new_capacity)
+
+    def get(self, key):
+        return self._cache.get(f"{self._scope()}:{key}")
+
+    def put(self, key, value):
+        self._cache.put(f"{self._scope()}:{key}", value)
+
+
+class SaaSState(StateManager):
+    """Per-user StateManager whose persistence goes to PostgreSQL instead of JSON."""
+
+    def __init__(self, user_id):
+        self.user_id = user_id
+        StateManager.__init__(self)
+        self.settings = riser_store.get_admin_settings()
+        self.repo_cache = ScopedFIFOCache(
+            capacity=int(self.settings.get("cache_size", 5)),
+            scope_getter=get_current_user,
+        )
+
+    def invalidate_settings(self):
+        with self.lock:
+            self.settings = riser_store.get_admin_settings()
+
+    # -- persistence overrides -------------------------------------------
+    def load_tag_cache(self):
+        with self.lock:
+            self.tags = riser_store.list_tags(self.user_id)
+            self.tag_assignments = riser_store.get_assignments(self.user_id)
+            if not self.tags:
+                self.tags = list(self.DEFAULT_TAGS)
+                self.save_tag_cache()
+
+    def load_scan_cache(self):
+        with self.lock:
+            self.repos = riser_store.load_repos(self.user_id)
+            self.scan_in_progress = False
+            self.scan_started_at = None
+            self.scan_finished_at = None
+            self.recompute_stats()
+
+    def save_tag_cache(self):
+        with self.lock:
+            riser_store.replace_tags(self.user_id, self.tags)
+            riser_store.set_assignments(self.user_id, self.tag_assignments)
+
+    def flush_scan_cache(self):
+        with self.lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+            self._dirty_writes = 0
+            riser_store.upsert_repos(self.user_id, self.repos)
+
+    def replace_source_conversations(self, source_file, chats):
+        new_chat_ids = []
+        with self.lock:
+            existing = [
+                chat for chat in self.conversations if chat.get("source_file") == source_file
+            ]
+            preserved = {}
+            for chat in existing:
+                manual = list(
+                    self.tag_assignments.get("chats", {}).get(str(chat.get("id")), []) or []
+                )
+                if manual:
+                    preserved[ChatLinker.chat_fingerprint(chat)] = manual
+            riser_store.delete_chats_by_source(self.user_id, source_file)
+            for chat in chats:
+                manual = preserved.get(ChatLinker.chat_fingerprint(chat))
+                if manual:
+                    self.tag_assignments.setdefault("chats", {})[str(chat.get("id"))] = list(manual)
+                riser_store.upsert_chat(self.user_id, chat)
+                new_chat_ids.append(str(chat.get("id")))
+            self.conversations = riser_store.list_chats(self.user_id)
+            valid = {str(chat.get("id")) for chat in self.conversations}
+            for key in list(self.tag_assignments.setdefault("chats", {})):
+                if key not in valid:
+                    self.tag_assignments["chats"].pop(key, None)
+            self.save_tag_cache()
+            ChatLinker.rebind_loaded_chats()
+        if new_chat_ids:
+            riser_jobs.enqueue(
+                self.user_id,
+                "chat_vectorize",
+                {"chat_ids": new_chat_ids},
+                f"vectorize {len(new_chat_ids)} chats",
+            )
+
+
+class SaaSDispatcher:
+    """Forward every attribute of the global ``state`` to the current tenant."""
+
+    def __getattr__(self, name):
+        return getattr(current_saas_state(), name)
+
+    def __setattr__(self, name, value):
+        setattr(current_saas_state(), name, value)
+
+
+_saas_states = {}
+_saas_states_lock = threading.Lock()
+
+
+def current_saas_state():
+    user_id = get_current_user()
+    if user_id is None:
+        raise RuntimeError("No current user in saas mode (unauthenticated state access).")
+    with _saas_states_lock:
+        if user_id not in _saas_states:
+            _saas_states[user_id] = SaaSState(user_id)
+        return _saas_states[user_id]
+
+
+def current_chat_files():
+    if riser_config.IS_SAAS:
+        user_id = get_current_user()
+        if user_id is None:
+            return []
+        return riser_store.list_chat_sources(user_id)
+    return state.chat_files
+
+
+if riser_config.IS_SAAS:
+    state = SaaSDispatcher()
+else:
+    state = StateManager()
+
 executor = ThreadPoolExecutor(max_workers=4)
 
 
@@ -652,6 +828,9 @@ class LLMService:
 
     @staticmethod
     def ask(prompt, url, model):
+        provider = str(state.settings.get('primary_llm_provider') or 'ollama').lower()
+        if provider == 'deepseek':
+            return LLMService._ask_deepseek(prompt)
         if not model:
             fallback = LLMService.fallback_for_prompt(prompt)
             print(f'[llm-fallback] missing model config: {fallback}')
@@ -701,6 +880,53 @@ class LLMService:
             print(f'[llm-fallback] offline/unavailable: {fallback}')
             return fallback
 
+    @staticmethod
+    def _ask_deepseek(prompt):
+        """OpenAI-compatible DeepSeek chat completion (primary LLM provider)."""
+        key = str(state.settings.get('deepseek_api_key') or '').strip()
+        if not key:
+            print('[llm-fallback] missing DeepSeek API key')
+            return LLMService.fallback_for_prompt(prompt)
+        model = str(state.settings.get('deepseek_model') or 'deepseek-chat').strip()
+        base = str(state.settings.get('deepseek_base_url') or 'https://api.deepseek.com').rstrip('/')
+        failure_key = ('deepseek', model)
+        with LLMService._cache_lock:
+            down_until = LLMService._failure_until.get(failure_key, 0)
+            if down_until > time.monotonic():
+                return LLMService.fallback_for_prompt(prompt)
+        try:
+            response = requests.post(
+                f'{base}/chat/completions',
+                headers={'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'},
+                json={
+                    'model': model,
+                    'messages': [{'role': 'user', 'content': prompt}],
+                    'stream': False,
+                    'temperature': 0.2,
+                },
+                timeout=60,
+            )
+            if response.status_code != 200:
+                with LLMService._cache_lock:
+                    LLMService._failure_until[failure_key] = time.monotonic() + LLMService._FAILURE_COOLDOWN
+                print(f'[llm-fallback] DeepSeek HTTP {response.status_code}')
+                return LLMService.fallback_for_prompt(prompt)
+            payload = response.json() or {}
+            choices = payload.get('choices') or []
+            if not choices:
+                return LLMService.fallback_for_prompt(prompt)
+            content = str((choices[0].get('message') or {}).get('content') or '').strip()
+            if not content:
+                return LLMService.fallback_for_prompt(prompt)
+            with LLMService._cache_lock:
+                LLMService._failure_until.pop(failure_key, None)
+            return content
+        except Exception:
+            with LLMService._cache_lock:
+                LLMService._failure_until[failure_key] = time.monotonic() + LLMService._FAILURE_COOLDOWN
+            print('[llm-fallback] DeepSeek offline/unavailable')
+            return LLMService.fallback_for_prompt(prompt)
+
 
 class LayaDecisionService:
     _pipeline = None
@@ -715,6 +941,8 @@ class LayaDecisionService:
         labels = [str(label).strip() for label in labels if str(label).strip()]
         if not labels:
             return {}
+        if riser_config.IS_SAAS:
+            return score_tags_with_embeddings(text, labels)
         chosen = self._resolve_backend()
         if state._laya_backend_logged != chosen:
             state._laya_backend_logged = chosen
@@ -806,6 +1034,59 @@ class LayaDecisionService:
             if number > 0:
                 scored[label] = round(min(1.0, max(0.0, number)), 3)
         return scored or None
+
+
+def _tag_by_name(name):
+    for tag in state.tags:
+        if str(tag.get('name') or tag.get('id')) == str(name):
+            return tag
+    return None
+
+
+def ensure_tag_embeddings(embedder):
+    """Embed every tag missing an embedding (``name + notes``); mutates in place."""
+    pending_names = []
+    pending_tags = []
+    for tag in state.tags:
+        if not tag.get('embedding'):
+            pending_names.append(str(tag.get('name') or tag.get('id') or '').strip())
+            pending_tags.append(tag)
+    if not pending_names:
+        return
+    texts = []
+    for tag in pending_tags:
+        name = str(tag.get('name') or tag.get('id') or '').strip()
+        notes = str(tag.get('notes') or '').strip()
+        texts.append(f'{name}. {notes}' if notes else name)
+    embeddings = embedder.embed(texts, background=True)
+    for tag, embedding in zip(pending_tags, embeddings):
+        tag['embedding'] = [float(x) for x in embedding]
+
+
+def score_tags_with_embeddings(text, labels=None):
+    """Score ``text`` against tags by cosine similarity over bge-m3 embeddings."""
+    labels = [str(label).strip() for label in (labels or state.get_tag_names()) if str(label).strip()]
+    if not labels:
+        return {}
+    try:
+        embedder = get_embedding_service(lambda: state.settings)
+        ensure_tag_embeddings(embedder)
+        tag_embeddings = []
+        tag_names = []
+        for name in labels:
+            tag = _tag_by_name(name)
+            embedding = (tag or {}).get('embedding')
+            if embedding:
+                tag_embeddings.append(embedding)
+                tag_names.append(name)
+        if not tag_embeddings:
+            return {}
+        chunks = riser_tagging.chunk_text(text or '', summary='')
+        chunk_embeddings = embedder.embed(chunks, background=False)
+        return riser_tagging.score_chunks_for_tags(chunk_embeddings, tag_embeddings, tag_names)
+    except Exception as exc:
+        state.log(f'[embedding] tagging fell back to keyword overlap: {exc}')
+        return LLMService.laya_scores_for_text(text, labels)
 
 
 _TITLE_STOPWORDS = {
@@ -2098,10 +2379,42 @@ def get_analytics():
     })
 
 
+def public_settings_view():
+    """Settings safe to return to the client: secrets masked, infra hidden for non-admins."""
+    settings = dict(state.settings)
+    for key in riser_config.SECRET_SETTINGS:
+        if settings.get(key):
+            settings[key] = 'configured'
+    if riser_config.IS_SAAS and not getattr(g, 'is_admin', False):
+        for key in riser_config.INFRASTRUCTURE_SETTINGS:
+            settings.pop(key, None)
+    return settings
+
+
 @app.route('/api/settings', methods=['GET', 'POST'])
 def update_settings():
     if request.method == 'GET':
-        return jsonify({'settings': state.settings, 'tags': state.tags})
+        return jsonify({'settings': public_settings_view(), 'tags': state.tags})
+    if riser_config.IS_SAAS:
+        payload = request.get_json(silent=True) or {}
+        updates = {}
+        for key in riser_config.DEFAULT_SETTINGS:
+            if key in payload:
+                updates[key] = payload[key]
+        for key in riser_config.SECRET_SETTINGS:
+            if updates.get(key) == 'configured':
+                updates.pop(key, None)
+        if 'primary_llm_provider' in updates:
+            provider = str(updates['primary_llm_provider']).strip().lower()
+            updates['primary_llm_provider'] = provider if provider in ('ollama', 'deepseek') else 'ollama'
+        if 'confidence' in updates:
+            updates['confidence'] = max(0, min(100, int(updates['confidence'])))
+        if 'cache_size' in updates:
+            updates['cache_size'] = max(1, min(20, int(updates['cache_size'])))
+        riser_store.set_admin_settings(updates)
+        for tenant in list(_saas_states.values()):
+            tenant.invalidate_settings()
+        return jsonify({'status': 'success', 'settings': public_settings_view()})
     payload = request.get_json(silent=True) or {}
     if 'cache_size' in payload:
         state.settings['cache_size'] = max(1, min(20, int(payload.get('cache_size', state.settings['cache_size']))))
@@ -2147,13 +2460,22 @@ def get_ollama_models():
 
 @app.route('/api/chat_files', methods=['GET'])
 def list_chat_files():
-    return jsonify({'files': state.chat_files})
+    return jsonify({'files': current_chat_files()})
 
 
 @app.route('/api/chat_files/<path:filename>', methods=['DELETE'])
 def delete_chat_file(filename):
-    known = {str(item.get('name')) for item in state.chat_files}
+    known = {str(item.get('name')) for item in current_chat_files()}
     target = filename if filename in known else secure_filename(filename)
+    if riser_config.IS_SAAS:
+        user_id = get_current_user()
+        riser_store.delete_chats_by_source(user_id, target)
+        tenant = current_saas_state()
+        with tenant.lock:
+            tenant.conversations = riser_store.list_chats(user_id)
+            ChatLinker.rebind_loaded_chats()
+        tenant.prune_chat_assignments()
+        return jsonify({'status': 'success', 'removed': target})
     with state.lock:
         state.chat_files = [f for f in state.chat_files if f.get('name') != target]
         state.conversations = [c for c in state.conversations if c.get('source_file') != target]
@@ -2234,9 +2556,10 @@ def import_chat_directory():
         imported.append(record)
     if imported:
         state.replace_source_conversations(folder_name, imported)
-    state.chat_files = [f for f in state.chat_files if f.get('name') != folder_name]
-    state.chat_files.append({'name': folder_name, 'type': source_name, 'size': 0, 'uploaded_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})
-    return jsonify({'status': 'success', 'count': len(imported), 'files': state.chat_files})
+    if not riser_config.IS_SAAS:
+        state.chat_files = [f for f in state.chat_files if f.get('name') != folder_name]
+        state.chat_files.append({'name': folder_name, 'type': source_name, 'size': 0, 'uploaded_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})
+    return jsonify({'status': 'success', 'count': len(imported), 'files': current_chat_files()})
 
 
 @app.route('/api/upload_chats', methods=['POST'])
@@ -2259,13 +2582,119 @@ def upload_chats():
         if parsed:
             state.replace_source_conversations(safe_name, parsed)
         uploaded_count += len(parsed)
-        state.chat_files = [f for f in state.chat_files if f.get('name') != safe_name]
-        state.chat_files.append({'name': safe_name, 'type': forced_source or (parsed[0].get('source') if parsed else 'Unknown'), 'size': len(file_content), 'uploaded_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})
-    return jsonify({'status': 'success', 'count': uploaded_count, 'files': state.chat_files})
+        if not riser_config.IS_SAAS:
+            state.chat_files = [f for f in state.chat_files if f.get('name') != safe_name]
+            state.chat_files.append({'name': safe_name, 'type': forced_source or (parsed[0].get('source') if parsed else 'Unknown'), 'size': len(file_content), 'uploaded_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')})
+    return jsonify({'status': 'success', 'count': uploaded_count, 'files': current_chat_files()})
+
+
+def _build_repo_profiles(ordered, tag_fp, previous):
+    """Shared repo-card construction: seed every card, mark dirty ones for analysis."""
+    profiles = []
+    dirty = []
+    for r in ordered:
+        raw_name = getattr(r, 'name', None)
+        repo_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else r.full_name
+        raw_description = getattr(r, 'description', None)
+        repo_description = raw_description if isinstance(raw_description, str) else ''
+        size = getattr(r, 'size', 0)
+        if not isinstance(size, int):
+            size = 0
+        pushed = pushed_at_of(r)
+        fingerprint = content_fingerprint(r.id, pushed, size)
+        cached = previous.get(str(r.id))
+        cache_hit = bool(
+            cached
+            and cached.get('status') == 'ready'
+            and cached.get('content_hash') == fingerprint
+            and cached.get('tag_fingerprint') == tag_fp
+        )
+        if cache_hit:
+            profile = dict(cached)
+            profile.update({
+                'full_name': r.full_name,
+                'name': repo_name,
+                'updated_at': r.updated_at,
+                'last_update': r.updated_at,
+                'size': size,
+                'status': 'ready',
+                'content_hash': fingerprint,
+                'tag_fingerprint': tag_fp,
+                'cache_hit': True,
+            })
+        else:
+            profile = {
+                'id': r.id,
+                'full_name': r.full_name,
+                'name': repo_name,
+                'description': (cached or {}).get('description') or repo_description or 'GitHub repository',
+                'last_update': r.updated_at,
+                'updated_at': r.updated_at,
+                'size': size,
+                'status': 'pending',
+                'tags': (cached or {}).get('tags') or {},
+                'content_hash': fingerprint,
+                'tag_fingerprint': tag_fp,
+                'cache_hit': False,
+                'custom_lines': (cached or {}).get('custom_lines'),
+                'abandon_score': (cached or {}).get('abandon_score'),
+                'secrets': (cached or {}).get('secrets'),
+                'smells': (cached or {}).get('smells'),
+                'mood': (cached or {}).get('mood'),
+                'tshirt': (cached or {}).get('tshirt'),
+                'linked_chats': list((cached or {}).get('linked_chats') or []),
+                'rejected_chat_fingerprints': list((cached or {}).get('rejected_chat_fingerprints') or []),
+            }
+            dirty.append(profile)
+        profiles.append(profile)
+    return profiles, dirty
+
+
+def saas_scan_github():
+    user_id = get_current_user()
+    token = riser_auth.get_user_access_token(user_id)
+    if not token:
+        return jsonify({'error': 'GitHub token unavailable; please sign in again.'}), 401
+    try:
+        g = Github(token)
+        user = g.get_user()
+        repos = list(user.get_repos(type='all', sort='updated', direction='desc'))
+        ordered = sorted(repos, key=lambda r: (r.updated_at or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc), r.full_name.lower()), reverse=True)
+
+        state.start_scan_generation()
+        state.log(f'[repo-sync] discovered {len(ordered)} repos via OAuth token')
+        tag_fp = state.tag_fingerprint()
+        previous = {str(repo.get('id')): repo for repo in state.repos}
+        profiles, dirty = _build_repo_profiles(ordered, tag_fp, previous)
+
+        with state.lock:
+            state.repos = profiles
+            state.recompute_stats()
+        state.flush_scan_cache()
+
+        for profile in dirty:
+            riser_jobs.enqueue(
+                user_id,
+                'repo_analyze',
+                {'repo_id': profile.get('id')},
+                f"analyze {profile.get('full_name')}",
+            )
+        with state.lock:
+            state.scan_in_progress = bool(dirty)
+            if not dirty:
+                state.scan_finished_at = datetime.datetime.now(datetime.timezone.utc)
+        if not dirty:
+            state.log('[repo-sync] every repo matched the content hash and tag list')
+        return jsonify(scan_status_payload())
+    except Exception as e:
+        state.log(f'[repo-sync] fatal error: {e}')
+        return jsonify({'error': str(e), 'status': 'error'}), 500
 
 
 @app.route('/api/github/scan', methods=['POST'])
 def scan_github():
+    if riser_config.IS_SAAS:
+        return saas_scan_github()
     payload = request.get_json(silent=True) or {}
     token = payload.get('token')
     if not token:
@@ -2283,63 +2712,7 @@ def scan_github():
         analyzer = RepoAnalyzer(token, payload.get('ollama_url'), payload.get('ollama_model'))
         tag_fp = state.tag_fingerprint()
         previous = {str(repo.get('id')): repo for repo in state.repos}
-        profiles = []
-        dirty = []
-        for r in ordered:
-            raw_name = getattr(r, 'name', None)
-            repo_name = raw_name if isinstance(raw_name, str) and raw_name.strip() else r.full_name
-            raw_description = getattr(r, 'description', None)
-            repo_description = raw_description if isinstance(raw_description, str) else ''
-            size = getattr(r, 'size', 0)
-            if not isinstance(size, int):
-                size = 0
-            pushed = pushed_at_of(r)
-            fingerprint = content_fingerprint(r.id, pushed, size)
-            cached = previous.get(str(r.id))
-            cache_hit = bool(
-                cached
-                and cached.get('status') == 'ready'
-                and cached.get('content_hash') == fingerprint
-                and cached.get('tag_fingerprint') == tag_fp
-            )
-            if cache_hit:
-                profile = dict(cached)
-                profile.update({
-                    'full_name': r.full_name,
-                    'name': repo_name,
-                    'updated_at': r.updated_at,
-                    'last_update': r.updated_at,
-                    'size': size,
-                    'status': 'ready',
-                    'content_hash': fingerprint,
-                    'tag_fingerprint': tag_fp,
-                    'cache_hit': True,
-                })
-            else:
-                profile = {
-                    'id': r.id,
-                    'full_name': r.full_name,
-                    'name': repo_name,
-                    'description': (cached or {}).get('description') or repo_description or 'GitHub repository',
-                    'last_update': r.updated_at,
-                    'updated_at': r.updated_at,
-                    'size': size,
-                    'status': 'pending',
-                    'tags': (cached or {}).get('tags') or {},
-                    'content_hash': fingerprint,
-                    'tag_fingerprint': tag_fp,
-                    'cache_hit': False,
-                    'custom_lines': (cached or {}).get('custom_lines'),
-                    'abandon_score': (cached or {}).get('abandon_score'),
-                    'secrets': (cached or {}).get('secrets'),
-                    'smells': (cached or {}).get('smells'),
-                    'mood': (cached or {}).get('mood'),
-                    'tshirt': (cached or {}).get('tshirt'),
-                    'linked_chats': list((cached or {}).get('linked_chats') or []),
-                    'rejected_chat_fingerprints': list((cached or {}).get('rejected_chat_fingerprints') or []),
-                }
-                dirty.append(profile)
-            profiles.append(profile)
+        profiles, dirty = _build_repo_profiles(ordered, tag_fp, previous)
 
         with state.lock:
             state.repos = profiles
@@ -2463,6 +2836,17 @@ def chats_overview():
 
 @app.route('/api/chats/retag', methods=['POST'])
 def retag_chats():
+    if riser_config.IS_SAAS:
+        with state.lock:
+            chat_ids = [chat.get('id') for chat in state.conversations]
+            state.chat_retag_total = len(chat_ids)
+            state.chat_retag_done = 0
+            state.chat_retag_in_progress = bool(chat_ids)
+        if chat_ids:
+            riser_jobs.enqueue(get_current_user(), 'chat_retag', {'chat_ids': chat_ids}, f'retag {len(chat_ids)} chats')
+        payload = chat_overview_payload()
+        payload['status'] = 'started'
+        return jsonify(payload)
     with state.lock:
         state.chat_retag_generation += 1
         generation = state.chat_retag_generation
@@ -2501,6 +2885,8 @@ def chat_detail(chat_id):
         'tags': chat.get('tags') or {},
         'visible_tags': visible,
         'manual_tags': list(state.tag_assignments.get('chats', {}).get(str(chat_id), []) or []),
+        'is_mixed': bool(chat.get('is_mixed')),
+        'shift_points': chat.get('shift_points') or [],
     })
 
 
@@ -2514,6 +2900,22 @@ def _link_in_repo(repo, fingerprint):
 
 @app.route('/api/link_chats', methods=['POST'])
 def link_chats():
+    if riser_config.IS_SAAS:
+        with state.lock:
+            ready = [repo for repo in state.repos if repo.get('status') == 'ready']
+            if not state.conversations:
+                return jsonify({'error': 'Import conversations before linking.'}), 400
+            if not ready:
+                return jsonify({'error': 'No ready repositories to link.'}), 400
+            state.link_generation += 1
+            state.link_total = len(ready)
+            state.link_done = 0
+            state.link_in_progress = True
+        riser_jobs.enqueue(get_current_user(), 'chat_link', {}, f'link chats across {len(ready)} repos')
+        state.log(f'[linker] matching conversations to {len(ready)} repos')
+        payload_out = scan_status_payload()
+        payload_out['status'] = 'started'
+        return jsonify(payload_out)
     payload = request.get_json(silent=True) or {}
     with state.lock:
         ready = [repo for repo in state.repos if repo.get('status') == 'ready']
@@ -2565,10 +2967,396 @@ def update_repo_link(repo_id, fingerprint):
 
 @app.route('/api/time_travel/<repo_id>', methods=['POST'])
 def time_travel(repo_id):
-    token = (request.get_json(silent=True) or {}).get('token')
+    if riser_config.IS_SAAS:
+        token = riser_auth.get_user_access_token(get_current_user())
+    else:
+        token = (request.get_json(silent=True) or {}).get('token')
     prompt = TimeTravelService.generate_master_prompt(repo_id, token)
     return jsonify({'prompt': prompt})
 
 
+# ---------------------------------------------------------------------------
+# SaaS: authentication guard, OAuth, admin, search, chunked upload, job queue.
+# ---------------------------------------------------------------------------
+def _mask_settings(settings, is_admin):
+    out = dict(settings or {})
+    for key in riser_config.SECRET_SETTINGS:
+        if out.get(key):
+            out[key] = 'configured'
+    if riser_config.IS_SAAS and not is_admin:
+        for key in riser_config.INFRASTRUCTURE_SETTINGS:
+            out.pop(key, None)
+    return out
+
+
+_PUBLIC_PATHS = {'/', '/api/bootstrap', '/api/admin/login'}
+
+
+@app.before_request
+def saas_auth_guard():
+    if not riser_config.IS_SAAS:
+        return None
+    g.user_id = session.get('user_id')
+    g.is_admin = bool(session.get('is_admin'))
+    if g.user_id is not None:
+        set_current_user(g.user_id)
+    path = request.path
+    if path in _PUBLIC_PATHS or path.startswith('/static/') or path.startswith('/auth/'):
+        return None
+    if g.user_id is None and not g.is_admin:
+        if path.startswith('/api/') or path.startswith('/admin'):
+            return jsonify({'error': 'authentication required'}), 401
+        return redirect(url_for('index'))
+    if path.startswith('/api/admin/') and path != '/api/admin/login' and not g.is_admin:
+        return jsonify({'error': 'admin token required'}), 403
+    return None
+
+
+@app.teardown_request
+def _clear_current_user(_exc):
+    _current_user_local.user_id = None
+
+
+# -- SaaS background worker handlers -------------------------------------
+def _saas_repo_analyze(job):
+    user_id = int(job['user_id'])
+    set_current_user(user_id)
+    repo_id = job['payload'].get('repo_id')
+    token = riser_auth.get_user_access_token(user_id)
+    repo = next((r for r in state.repos if str(r.get('id')) == str(repo_id)), None)
+    if repo is None:
+        return
+    analyzer = RepoAnalyzer(token, None, None)
+    analyzer.analyze(repo, generation=None)
+    state.flush_scan_cache()
+    with state.lock:
+        remaining = any(r.get('status') in ('pending', 'analyzing') for r in state.repos)
+        if not remaining:
+            state.scan_in_progress = False
+            state.scan_finished_at = datetime.datetime.now(datetime.timezone.utc)
+    riser_jobs.update_progress(job['id'], 1.0, f"analyzed {repo.get('full_name')}")
+
+
+def _vectorize_chats(user_id, chat_ids, job_id):
+    embedder = get_embedding_service(lambda: state.settings)
+    ensure_tag_embeddings(embedder)
+    state.save_tag_cache()
+    tags = list(state.tags)
+    aligned_names = [str(t.get('name') or t.get('id')) for t in tags if t.get('embedding')]
+    tag_embeddings = [t.get('embedding') for t in tags if t.get('embedding')]
+    threshold = confidence_ratio()
+    total = max(1, len(chat_ids))
+    for index, chat_id in enumerate(chat_ids):
+        chat = riser_store.get_chat(user_id, chat_id)
+        if chat is None:
+            continue
+        summary = f"{chat.get('title') or ''}. {chat.get('summary') or ''}"
+        chunks = riser_tagging.chunk_text(chat.get('text') or '', summary=summary)
+        chunk_embeddings = embedder.embed(chunks, background=True)
+        shift = riser_tagging.detect_topic_shifts(
+            chunks, chunk_embeddings, tag_embeddings, aligned_names, threshold=threshold
+        )
+        scores = riser_tagging.score_chunks_for_tags(chunk_embeddings, tag_embeddings, aligned_names)
+        riser_store.replace_chunks(
+            user_id, chat_id,
+            [{'text': c, 'embedding': e} for c, e in zip(chunks, chunk_embeddings)],
+        )
+        chat['tags'] = scores
+        chat['is_mixed'] = shift['is_mixed']
+        chat['shift_points'] = shift['shift_points']
+        riser_store.upsert_chat(user_id, chat)
+        riser_jobs.update_progress(job_id, (index + 1) / total, f"vectorized {index + 1}/{total}")
+    tenant = current_saas_state()
+    with tenant.lock:
+        tenant.conversations = riser_store.list_chats(user_id)
+
+
+def _saas_chat_vectorize(job):
+    user_id = int(job['user_id'])
+    set_current_user(user_id)
+    _vectorize_chats(user_id, job['payload'].get('chat_ids') or [], job['id'])
+
+
+def _saas_chat_retag(job):
+    user_id = int(job['user_id'])
+    set_current_user(user_id)
+    chat_ids = job['payload'].get('chat_ids') or [c['id'] for c in state.conversations]
+    _vectorize_chats(user_id, chat_ids, job['id'])
+
+
+def _saas_chat_link(job):
+    user_id = int(job['user_id'])
+    set_current_user(user_id)
+    generation = state.link_generation
+    linker = ChatLinker(None, None)
+    linker.run(generation)
+    state.flush_scan_cache()
+    riser_jobs.update_progress(job['id'], 1.0, 'linked conversations')
+
+
+# -- SaaS admin login / logout -------------------------------------------
+@app.route('/api/admin/login', methods=['POST'])
+def admin_login():
+    payload = request.get_json(silent=True) or {}
+    token = str(payload.get('token') or '').strip()
+    if not token or not riser_auth.verify_admin_token(token):
+        return jsonify({'error': 'invalid admin token'}), 401
+    session.clear()
+    session['is_admin'] = True
+    return jsonify({'status': 'success', 'is_admin': True})
+
+
+@app.route('/api/admin/logout', methods=['POST'])
+def admin_logout():
+    session.clear()
+    return jsonify({'status': 'success'})
+
+
+@app.route('/api/admin/settings', methods=['GET', 'POST'])
+def admin_settings():
+    if request.method == 'GET':
+        return jsonify({'settings': _mask_settings(riser_store.get_admin_settings(), True)})
+    payload = request.get_json(silent=True) or {}
+    updates = {}
+    for key in riser_config.DEFAULT_SETTINGS:
+        if key in payload:
+            updates[key] = payload[key]
+    for key in riser_config.SECRET_SETTINGS:
+        if updates.get(key) == 'configured':
+            updates.pop(key, None)
+    if 'primary_llm_provider' in updates:
+        provider = str(updates['primary_llm_provider']).strip().lower()
+        updates['primary_llm_provider'] = provider if provider in ('ollama', 'deepseek') else 'ollama'
+    if 'confidence' in updates:
+        updates['confidence'] = max(0, min(100, int(updates['confidence'])))
+    riser_store.set_admin_settings(updates)
+    for tenant in list(_saas_states.values()):
+        tenant.invalidate_settings()
+    return jsonify({'status': 'success', 'settings': _mask_settings(riser_store.get_admin_settings(), True)})
+
+
+# -- GitHub OAuth --------------------------------------------------------
+@app.route('/auth/github')
+def auth_github():
+    state_param = secrets.token_urlsafe(16)
+    session['oauth_state'] = state_param
+    if not riser_auth.oauth_configured():
+        return jsonify({'error': 'GitHub OAuth is not configured.'}), 503
+    return redirect(riser_auth.oauth_authorize_url(state_param))
+
+
+@app.route('/auth/github/callback')
+def auth_github_callback():
+    code = request.args.get('code')
+    state_param = request.args.get('state')
+    if not code or not state_param or state_param != session.get('oauth_state'):
+        return jsonify({'error': 'invalid OAuth state'}), 401
+    try:
+        token_payload = riser_auth.exchange_code(code)
+        access_token = token_payload.get('access_token') or ''
+        refresh_token = token_payload.get('refresh_token') or ''
+        if not access_token:
+            return jsonify({'error': 'GitHub token exchange failed.'}), 502
+        profile = riser_auth.fetch_github_user(access_token)
+        user = riser_auth.upsert_user(profile, access_token, refresh_token)
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({'error': f'OAuth failed: {exc}'}), 502
+    session.clear()
+    session['user_id'] = int(user['id'])
+    session['is_admin'] = False
+    return redirect(url_for('index'))
+
+
+@app.route('/auth/logout')
+def auth_logout():
+    session.clear()
+    return redirect(url_for('index'))
+
+
+# -- Hybrid search -------------------------------------------------------
+@app.route('/api/search', methods=['GET'])
+def search_corpus():
+    query_text = (request.args.get('q') or '').strip()
+    mode = (request.args.get('mode') or 'semantic').strip()
+    if not query_text:
+        return jsonify({'results': {'chats': [], 'repos': []}})
+    if riser_config.IS_SAAS:
+        user_id = get_current_user()
+        vector = None
+        if mode == 'semantic':
+            embedder = get_embedding_service(lambda: state.settings)
+            vector = embedder.embed_one(query_text, background=False)
+            chats = riser_store.search_chats(user_id, query_text, limit=20, vector=vector)
+            repos = []
+        else:
+            chats = riser_store.search_chats(user_id, query_text, limit=20)
+            repos = riser_store.search_repos(user_id, query_text, limit=10)
+        return jsonify({'results': {'chats': chats, 'repos': repos}})
+    # Local fallback: keyword match over in-memory conversations.
+    lowered = query_text.lower()
+    chats = [
+        {
+            'id': chat.get('id'),
+            'title': chat.get('title'),
+            'summary': chat.get('summary'),
+            'source': chat.get('source'),
+            'created_on': chat.get('created_on'),
+            'closure_reason': chat.get('closure_reason'),
+            'match': 'keyword',
+        }
+        for chat in state.conversations
+        if lowered in ((chat.get('title') or '') + ' ' + (chat.get('text') or '') + ' ' + (chat.get('summary') or '')).lower()
+    ][:20]
+    return jsonify({'results': {'chats': chats, 'repos': []}})
+
+
+# -- Job queue progress --------------------------------------------------
+@app.route('/api/jobs', methods=['GET'])
+def list_jobs():
+    if riser_config.IS_SAAS:
+        user_id = get_current_user() if not getattr(g, 'is_admin', False) else None
+        if user_id is None and getattr(g, 'is_admin', False):
+            rows = riser_pg.query(
+                "SELECT id, user_id, kind, status, attempts, error, progress, note, created_at, "
+                "started_at, completed_at FROM job_queue ORDER BY created_at DESC LIMIT 50"
+            )
+            return jsonify({'jobs': rows})
+        return jsonify({'jobs': riser_jobs.statuses(user_id, limit=20)})
+    return jsonify({'jobs': []})
+
+
+# -- Cloudflare-safe chunked upload --------------------------------------
+_upload_sessions = {}
+_upload_sessions_lock = threading.Lock()
+
+
+@app.route('/api/upload/init', methods=['POST'])
+def upload_init():
+    payload = request.get_json(silent=True) or {}
+    filename = secure_filename(str(payload.get('filename') or 'export.json'))
+    source_type = str(payload.get('source_type') or '').strip() or None
+    upload_id = uuid.uuid4().hex
+    with _upload_sessions_lock:
+        _upload_sessions[upload_id] = {
+            'filename': filename,
+            'source_type': source_type,
+            'chunks': {},
+        }
+    return jsonify({'upload_id': upload_id})
+
+
+@app.route('/api/upload/chunk', methods=['POST'])
+def upload_chunk():
+    upload_id = request.form.get('upload_id') or ''
+    chunk_index = request.form.get('chunk_index') or ''
+    with _upload_sessions_lock:
+        session_record = _upload_sessions.get(upload_id)
+    if session_record is None:
+        return jsonify({'error': 'unknown upload session'}), 404
+    file = request.files.get('file')
+    if not file:
+        return jsonify({'error': 'chunk file missing'}), 400
+    try:
+        index = int(chunk_index)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'invalid chunk index'}), 400
+    with _upload_sessions_lock:
+        session_record['chunks'][index] = file.read()
+    return jsonify({'status': 'received', 'chunk': index})
+
+
+@app.route('/api/upload/complete', methods=['POST'])
+def upload_complete():
+    payload = request.get_json(silent=True) or {}
+    upload_id = payload.get('upload_id') or ''
+    with _upload_sessions_lock:
+        session_record = _upload_sessions.pop(upload_id, None)
+    if session_record is None:
+        return jsonify({'error': 'unknown upload session'}), 404
+    ordered = [session_record['chunks'][i] for i in sorted(session_record['chunks'])]
+    if not ordered:
+        return jsonify({'error': 'no chunks uploaded'}), 400
+    blob = b''.join(ordered)
+    try:
+        parsed = ChatAnalyzer.parse_and_analyze(blob.decode('utf-8', errors='ignore'), None, None)
+        source_type = session_record['source_type']
+        for chat in parsed:
+            chat['source_file'] = session_record['filename']
+            if source_type:
+                chat['source'] = source_type if str(chat.get('source')).lower() in ('chatgpt', 'gemini') else chat.get('source')
+        if parsed:
+            state.replace_source_conversations(session_record['filename'], parsed)
+        return jsonify({'status': 'success', 'count': len(parsed), 'files': current_chat_files()})
+    finally:
+        del blob  # release the temporary buffer immediately
+        del ordered
+
+
+# -- Embedding routing status --------------------------------------------
+@app.route('/api/embedding/status', methods=['GET'])
+def embedding_status():
+    if riser_config.IS_SAAS:
+        embedder = get_embedding_service(lambda: state.settings)
+        return jsonify({'status': embedder.status()})
+    return jsonify({'status': {'model': riser_config.EMBEDDING_MODEL, 'endpoints': []}})
+
+
+# -- Bootstrap for the mode-aware frontend -------------------------------
+@app.route('/api/bootstrap', methods=['GET'])
+def bootstrap():
+    payload = {
+        'mode': riser_config.APP_MODE,
+        'is_saas': riser_config.IS_SAAS,
+        'authenticated': bool(session.get('user_id')) or bool(session.get('is_admin')),
+        'is_admin': bool(session.get('is_admin')),
+        'github_login': None,
+        'oauth_configured': riser_auth.oauth_configured() if riser_config.IS_SAAS else False,
+        'settings': {},
+        'tags': [],
+    }
+    if riser_config.IS_SAAS:
+        if session.get('user_id'):
+            user = riser_auth.get_user(int(session['user_id']))
+            payload['github_login'] = (user or {}).get('login')
+            payload['settings'] = _mask_settings(state.settings, bool(session.get('is_admin')))
+            payload['tags'] = state.tags
+        elif session.get('is_admin'):
+            payload['settings'] = _mask_settings(riser_store.get_admin_settings(), True)
+    else:
+        payload['settings'] = public_settings_view()
+        payload['tags'] = state.tags
+    return jsonify(payload)
+
+
+# ---------------------------------------------------------------------------
+# SaaS startup: schema, admin token, worker.
+# ---------------------------------------------------------------------------
+_saas_worker = None
+
+
+def _start_saas_runtime():
+    global _saas_worker
+    if not riser_config.IS_SAAS:
+        return
+    riser_pg.ensure_schema()
+    token = riser_auth.ensure_admin_token()
+    if token:
+        print(f'[riser] master admin token (token-only login, no username): {token}')
+        print('[riser] store this token; it is only shown once.')
+    _saas_worker = riser_jobs.Worker(
+        {
+            'repo_analyze': _saas_repo_analyze,
+            'chat_vectorize': _saas_chat_vectorize,
+            'chat_retag': _saas_chat_retag,
+            'chat_link': _saas_chat_link,
+        }
+    )
+    _saas_worker.start()
+    print('[riser] saas mode: PostgreSQL job queue worker started')
+
+
+_start_saas_runtime()
+
+
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000)
+    app.run(host='0.0.0.0', port=5000, threaded=True)

@@ -596,6 +596,66 @@ h1 {
 .media-item audio { width: 100%; }
 .media-caption { padding: 8px 10px; font-size: 0.72rem; color: var(--text-muted); }
 
+/* ---- SaaS: login screen, search, admin settings, job queue, MIXED ---- */
+.login-screen {
+  position: fixed; inset: 0; z-index: 50;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(5, 9, 20, 0.9);
+}
+.login-card {
+  width: 420px; max-width: 92vw;
+  background: var(--surface-strong);
+  border: 1px solid var(--border);
+  border-radius: 16px; padding: 28px;
+  box-shadow: var(--shadow-soft);
+}
+.login-card h1 { margin: 0 0 8px; font-size: 1.4rem; }
+.login-card p { color: var(--text-muted); margin: 0 0 20px; }
+.login-actions { display: flex; flex-direction: column; gap: 12px; }
+.login-actions .btn { width: 100%; }
+.search-bar {
+  display: flex; gap: 8px; align-items: center;
+  margin: 14px 0 4px;
+}
+.search-bar input[type="search"] {
+  flex: 1; padding: 10px 14px;
+  background: var(--bg-panel); color: var(--text-main);
+  border: 1px solid var(--border); border-radius: 10px;
+}
+.search-results { margin-top: 12px; }
+.search-result {
+  display: flex; justify-content: space-between; gap: 12px;
+  padding: 10px 14px; border: 1px solid var(--border);
+  border-radius: 10px; margin-bottom: 8px; cursor: pointer;
+  background: var(--surface);
+}
+.search-result:hover { background: var(--surface-hover); }
+.search-result .match { color: var(--primary); font-size: 0.72rem; }
+.shift-banner {
+  margin: 10px 0; padding: 10px 14px;
+  background: rgba(246, 183, 93, 0.12);
+  border: 1px solid rgba(246, 183, 93, 0.4);
+  border-radius: 10px; color: var(--warning);
+}
+.shift-point { font-size: 0.8rem; color: var(--text-muted); margin: 4px 0; }
+.job-panel { margin: 14px 0; }
+.job-row {
+  display: flex; justify-content: space-between; gap: 12px; align-items: center;
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px;
+  margin-bottom: 6px; font-size: 0.82rem;
+}
+.job-row .bar { flex: 1; height: 6px; background: var(--bg-panel); border-radius: 3px; overflow: hidden; }
+.job-row .bar > span { display: block; height: 100%; background: var(--primary); }
+.admin-section { border-top: 1px solid var(--border); margin-top: 16px; padding-top: 14px; }
+.admin-section h4 { margin: 0 0 10px; color: var(--primary); }
+.inline-toggle { display: flex; align-items: center; gap: 8px; }
+.badge-mixed { background: rgba(246, 183, 93, 0.2); color: var(--warning); border: 1px solid rgba(246, 183, 93, 0.4); }
+.settings-select, .settings-input {
+  width: 100%; padding: 9px 11px; margin-top: 6px;
+  background: var(--bg-panel); color: var(--text-main);
+  border: 1px solid var(--border); border-radius: 10px;
+}
+
 @media (max-width: 900px) {
   body { overflow: auto; }
   .app-shell {

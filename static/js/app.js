@@ -23,6 +23,7 @@ const app = {
         this.restoreDirectoryHandles();
         this.listChatFiles();
         this.loadSettings();
+        this.bootstrap();
         setInterval(() => {
             if (this.currentTab === 'repos' || this.currentTab === 'laya') {
                 this.pollData();
@@ -30,6 +31,44 @@ const app = {
                 this.pollChats();
             }
         }, 3000);
+        setInterval(() => this.pollJobs(), 3000);
+    },
+    async bootstrap() {
+        try {
+            const data = await this.fetchJson('/api/bootstrap');
+            this.mode = data.mode || 'local';
+            this.isSaas = data.is_saas === true;
+            this.isAdmin = data.is_admin === true;
+            this.githubLogin = data.github_login || null;
+            if (!this.isSaas) return;
+            this.applySaasMode(data);
+            if (!data.authenticated) {
+                document.getElementById('loginScreen').style.display = 'flex';
+                document.getElementById('loginOauthNote').textContent = data.oauth_configured
+                    ? ''
+                    : 'GitHub OAuth is not configured on this server.';
+                return;
+            }
+            document.getElementById('loginScreen').style.display = 'none';
+        } catch (error) {
+            console.warn('bootstrap failed', error);
+        }
+    },
+    applySaasMode(data) {
+        // OAuth replaces the manual PAT in saas mode.
+        const ghTokenGroup = document.getElementById('ghTokenGroup');
+        if (ghTokenGroup) ghTokenGroup.style.display = 'none';
+        const sessionBox = document.getElementById('sessionBox');
+        if (sessionBox) {
+            sessionBox.style.display = 'block';
+            const userLabel = document.getElementById('sessionUser');
+            userLabel.textContent = this.isAdmin
+                ? 'signed in as administrator'
+                : `signed in as ${this.githubLogin || 'GitHub user'}`;
+            document.getElementById('sessionSignout').style.display = 'inline-block';
+        }
+        const adminButton = document.getElementById('settingsAdminButton');
+        if (adminButton) adminButton.style.display = this.isAdmin ? 'block' : 'none';
     },
     async fetchJson(url, options = {}) {
         const response = await fetch(url, options);
@@ -640,6 +679,17 @@ const app = {
         meta.textContent = `${chat.source || ''} · ${chat.created_on || 'undated'} · ${chat.closure_reason || ''}${chat.language ? ` · ${chat.language}` : ''}`;
         summary.textContent = chat.summary || '';
         tags.innerHTML = (chat.visible_tags || []).map(name => `<span class="badge">${this.escape(name)}</span>`).join('');
+        const shift = document.getElementById('readerShift');
+        if (chat.is_mixed && Array.isArray(chat.shift_points) && chat.shift_points.length) {
+            shift.hidden = false;
+            shift.innerHTML = '<strong>⚠️ MIXED / topic shift detected</strong>' + chat.shift_points.map(p => {
+                const label = p.kind === 'tag_change' ? `${this.escape(p.from_tag || '')} → ${this.escape(p.to_tag || '')}` : 'sharp topic drop';
+                return `<div class="shift-point">• ${label}${p.preview ? ` · "${this.escape(p.preview)}"` : ''}</div>`;
+            }).join('');
+        } else {
+            shift.hidden = true;
+            shift.innerHTML = '';
+        }
         if (linkDetails) {
             if (linkContext) {
                 const score = Number(linkContext.score);
@@ -876,17 +926,25 @@ const app = {
         const inputId = sourceType === 'ChatGPT' ? 'chatUploadChatGPT' : sourceType === 'Gemini' ? 'chatUploadGemini' : 'chatInput';
         const input = document.getElementById(inputId);
         if (!input || !input.files.length) return;
-        const formData = new FormData();
-        for (const file of input.files) {
-            formData.append('file', file);
-        }
-        if (sourceType) {
-            formData.append('source_type', sourceType);
-        }
-        formData.append('ollama_url', localStorage.getItem('ollamaUrl') || 'http://localhost:11434');
-        formData.append('ollama_model', localStorage.getItem('ollamaModel') || 'llama3.1');
-        document.getElementById('chatStatus').innerText = "⏳ Parsing...";
+        const files = Array.from(input.files);
+        const LARGE = 20 * 1024 * 1024;
         try {
+            if (files.some(file => file.size >= LARGE)) {
+                // Cloudflare-safe chunked upload for large exports.
+                await this.uploadChatsChunked(sourceType, files);
+                input.value = '';
+                return;
+            }
+            const formData = new FormData();
+            for (const file of files) {
+                formData.append('file', file);
+            }
+            if (sourceType) {
+                formData.append('source_type', sourceType);
+            }
+            formData.append('ollama_url', localStorage.getItem('ollamaUrl') || 'http://localhost:11434');
+            formData.append('ollama_model', localStorage.getItem('ollamaModel') || 'llama3.1');
+            document.getElementById('chatStatus').innerText = "⏳ Parsing...";
             const data = await this.fetchJson('/api/upload_chats', { method: 'POST', body: formData });
             document.getElementById('chatStatus').innerText = `✅ Processed ${data.count} chats.`;
             input.value = '';
@@ -1341,6 +1399,163 @@ const app = {
             link.click();
             btns.style.display = 'flex';
         });
+    },
+    loginWithGithub() {
+        window.location.href = '/auth/github';
+    },
+    openAdminLogin() {
+        document.getElementById('adminLoginModal').style.display = 'flex';
+    },
+    async adminLogin() {
+        const token = document.getElementById('adminTokenInput').value.trim();
+        if (!token) return;
+        try {
+            const data = await this.fetchJson('/api/admin/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token }),
+            });
+            if (data.status === 'success') window.location.reload();
+        } catch (error) {
+            alert(`Admin login failed: ${error.message || error}`);
+        }
+    },
+    signOut() {
+        const path = this.isAdmin ? '/api/admin/logout' : '/auth/logout';
+        if (this.isAdmin) {
+            this.fetchJson(path, { method: 'POST' }).then(() => window.location.reload());
+        } else {
+            window.location.href = path;
+        }
+    },
+    async openAdminSettings() {
+        try {
+            const data = await this.fetchJson('/api/admin/settings');
+            const s = data.settings || {};
+            document.getElementById('primaryLlmProvider').value = s.primary_llm_provider || 'ollama';
+            document.getElementById('adminOllamaUrl').value = s.ollama_url || '';
+            document.getElementById('adminOllamaModel').value = s.ollama_model || '';
+            document.getElementById('adminDeepseekKey').value = '';
+            document.getElementById('adminDeepseekKey').placeholder = s.deepseek_api_key === 'configured' ? 'configured (leave blank to keep)' : '';
+            document.getElementById('adminDeepseekModel').value = s.deepseek_model || 'deepseek-chat';
+            document.getElementById('adminPrimaryEmbedUrl').value = s.primary_embedding_url || '';
+            document.getElementById('adminFallbackEmbedUrl').value = s.embedding_fallback_url || '';
+            document.getElementById('adminEmbedModel').value = s.embedding_model || 'bge-m3';
+            document.getElementById('adminSettingsModal').style.display = 'flex';
+        } catch (error) {
+            alert(`Unable to load infrastructure settings: ${error.message || error}`);
+        }
+    },
+    async saveAdminSettings() {
+        const deepseekKey = document.getElementById('adminDeepseekKey').value.trim();
+        const payload = {
+            primary_llm_provider: document.getElementById('primaryLlmProvider').value,
+            ollama_url: document.getElementById('adminOllamaUrl').value.trim(),
+            ollama_model: document.getElementById('adminOllamaModel').value.trim(),
+            deepseek_model: document.getElementById('adminDeepseekModel').value.trim(),
+            primary_embedding_url: document.getElementById('adminPrimaryEmbedUrl').value.trim(),
+            embedding_fallback_url: document.getElementById('adminFallbackEmbedUrl').value.trim(),
+            embedding_model: document.getElementById('adminEmbedModel').value.trim(),
+        };
+        if (deepseekKey) payload.deepseek_api_key = deepseekKey;
+        try {
+            await this.fetchJson('/api/admin/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            document.getElementById('adminSettingsModal').style.display = 'none';
+        } catch (error) {
+            alert(`Unable to save infrastructure settings: ${error.message || error}`);
+        }
+    },
+    async searchCorpus() {
+        const q = document.getElementById('corpusSearch').value.trim();
+        const mode = document.getElementById('corpusSearchMode').value;
+        const host = document.getElementById('searchResults');
+        if (!q) { host.innerHTML = ''; return; }
+        host.innerHTML = '<div class="muted">Searching…</div>';
+        try {
+            const data = await this.fetchJson(`/api/search?q=${encodeURIComponent(q)}&mode=${encodeURIComponent(mode)}`);
+            const results = (data.results || {});
+            const chats = results.chats || [];
+            const repos = results.repos || [];
+            if (!chats.length && !repos.length) {
+                host.innerHTML = '<div class="muted">No matches.</div>';
+                return;
+            }
+            host.innerHTML = [
+                ...repos.map(r => `
+                    <div class="search-result" data-repo="${this.escape(r.id)}">
+                        <div><strong>📦 ${this.escape(r.full_name || '')}</strong>
+                        <div class="muted">${this.escape(r.description || '')}</div></div>
+                        <span class="match">repo</span>
+                    </div>`),
+                ...chats.map(c => `
+                    <div class="search-result" data-chat="${this.escape(c.id)}">
+                        <div><strong>💬 ${this.escape(c.title || 'Conversation')}</strong>
+                        <div class="muted">${this.escape(c.summary || '')}</div></div>
+                        <span class="match">${this.escape(c.match || mode)}</span>
+                    </div>`),
+            ].join('');
+            host.querySelectorAll('[data-chat]').forEach(el => el.onclick = () => this.openChat(el.dataset.chat));
+            host.querySelectorAll('[data-repo]').forEach(el => el.onclick = () => { this.switchTab('repos'); this.pollData(); });
+        } catch (error) {
+            host.innerHTML = `<div class="muted">⚠️ ${this.escape(error.message || 'Search failed.')}</div>`;
+        }
+    },
+    async pollJobs() {
+        if (!this.isSaas) return;
+        try {
+            const data = await this.fetchJson('/api/jobs');
+            const jobs = data.jobs || [];
+            const panel = document.getElementById('jobPanel');
+            if (!jobs.length) { panel.hidden = true; panel.innerHTML = ''; return; }
+            panel.hidden = false;
+            const active = jobs.filter(j => j.status === 'pending' || j.status === 'running');
+            if (!active.length) { panel.hidden = true; panel.innerHTML = ''; return; }
+            panel.innerHTML = '<div class="muted" style="margin-bottom:6px;">Background jobs</div>' + active.slice(0, 5).map(j => {
+                const pct = Math.round((Number(j.progress) || 0) * 100);
+                return `<div class="job-row">
+                    <span>${this.escape(j.kind || 'job')}</span>
+                    <span class="muted">${this.escape(j.note || j.status || '')}</span>
+                    <div class="bar"><span style="width:${pct}%"></span></div>
+                    <span>${pct}%</span>
+                </div>`;
+            }).join('');
+        } catch (error) {
+            // jobs endpoint is saas-only; ignore in local mode
+        }
+    },
+    async uploadChatsChunked(sourceType, files) {
+        for (const file of files) {
+            const CHUNK = 20 * 1024 * 1024; // 20 MB, well under Cloudflare's 100 MB limit
+            const init = await this.fetchJson('/api/upload/init', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filename: file.name, source_type: sourceType }),
+            });
+            const uploadId = init.upload_id;
+            const total = Math.ceil(file.size / CHUNK) || 1;
+            document.getElementById('chatStatus').innerText = `⏳ Uploading ${file.name}… 0%`;
+            for (let i = 0; i < total; i += 1) {
+                const slice = file.slice(i * CHUNK, Math.min((i + 1) * CHUNK, file.size));
+                const form = new FormData();
+                form.append('upload_id', uploadId);
+                form.append('chunk_index', String(i));
+                form.append('file', slice, file.name);
+                await this.fetchJson('/api/upload/chunk', { method: 'POST', body: form });
+                document.getElementById('chatStatus').innerText = `⏳ Uploading ${file.name}… ${Math.round(((i + 1) / total) * 100)}%`;
+            }
+            const done = await this.fetchJson('/api/upload/complete', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ upload_id: uploadId }),
+            });
+            document.getElementById('chatStatus').innerText = `✅ Processed ${done.count} chats from ${file.name}.`;
+        }
+        await this.listChatFiles();
+        await this.pollChats();
     },
     escape(value) {
         return String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));

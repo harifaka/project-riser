@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+data
+uploads
+output
+tests
+docs
+node_modules
+.env
+Dockerfile
+docker-compose.yml

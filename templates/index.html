@@ -7,6 +7,19 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 </head>
 <body>
+    <!-- SaaS login screen (hidden in local mode / when authenticated) -->
+    <div class="login-screen" id="loginScreen" style="display:none;">
+        <div class="login-card">
+            <h1>Project Riser 🚀</h1>
+            <p>Sign in to connect your GitHub repositories and AI chat history.</p>
+            <div class="login-actions">
+                <button class="btn primary" id="loginGithubBtn" onclick="app.loginWithGithub()">Sign in with GitHub</button>
+                <button class="btn outline" id="loginAdminBtn" onclick="app.openAdminLogin()">Admin token login</button>
+            </div>
+            <div class="muted" id="loginOauthNote" style="margin-top:12px; font-size:0.8rem;"></div>
+        </div>
+    </div>
+
     <div class="app-shell">
         <aside class="sidebar">
             <div class="brand-block">
@@ -44,6 +57,11 @@
             </nav>
 
             <div class="spacer"></div>
+
+            <div id="sessionBox" class="session-box" style="display:none;">
+                <div id="sessionUser" class="muted" style="font-size:0.8rem;"></div>
+                <button class="nav-btn outline" id="sessionSignout" onclick="app.signOut()" style="display:none;">Sign out</button>
+            </div>
 
             <button class="nav-btn outline settings-button" onclick="app.toggleSettings()">
                 <span>Settings & Cache</span>
@@ -122,6 +140,16 @@
                     <div class="progress-track"><div id="chatProgressBar" class="progress-bar"></div></div>
                 </div>
                 <div id="chatStatus" class="status-text"></div>
+                <div class="search-bar">
+                    <input type="search" id="corpusSearch" placeholder="Search chats… (keyword or AI semantic)" onkeydown="if(event.key==='Enter')app.searchCorpus()">
+                    <select id="corpusSearchMode" class="settings-select" style="width:auto; margin-top:0;">
+                        <option value="semantic">AI semantic</option>
+                        <option value="keyword">Keyword</option>
+                    </select>
+                    <button class="btn primary" onclick="app.searchCorpus()">Search</button>
+                </div>
+                <div class="search-results" id="searchResults"></div>
+                <div class="job-panel" id="jobPanel" hidden></div>
                 <div class="chat-tools">
                     <button class="btn outline" onclick="app.retagChats()">Retag conversations</button>
                 </div>
@@ -207,7 +235,10 @@
     <div class="modal-backdrop" id="settingsModal" style="display:none;">
         <div class="modal">
             <h2>Settings & Resources</h2>
-            <div class="form-group"><label>GitHub PAT Token</label><input type="password" id="ghToken"></div>
+            <div class="form-group" id="ghTokenGroup"><label>GitHub PAT Token</label><input type="password" id="ghToken"></div>
+            <div class="form-group" id="settingsAdminButton" style="display:none;">
+                <button class="btn outline" onclick="app.openAdminSettings()">⚙️ Infrastructure settings</button>
+            </div>
             <div class="form-group"><label>Virtual RAM Cache Limit</label><input type="range" id="cacheSlider" min="1" max="20" value="5" oninput="document.getElementById('cacheVal').innerText=this.value"><div style="text-align:right;"><span id="cacheVal">5</span> repos</div></div>
             <div class="form-group">
                 <label>Repository ZIP processing</label>
@@ -301,6 +332,7 @@
             </div>
             <p id="readerSummary"></p>
             <div id="readerLinkContext" class="muted" hidden></div>
+            <div id="readerShift" class="shift-banner" hidden></div>
             <div id="readerTags" class="chip-row"></div>
             <div id="readerMedia" class="media-gallery"></div>
             <div id="readerText" class="reader-text"></div>
@@ -316,6 +348,46 @@
             <div id="linkList" class="link-list"></div>
             <div class="modal-actions">
                 <button class="btn outline" onclick="document.getElementById('linkModal').style.display='none'">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- SaaS admin token login -->
+    <div class="modal-backdrop" id="adminLoginModal" style="display:none;">
+        <div class="modal" style="width:420px; max-width:92vw;">
+            <h2>Admin login</h2>
+            <div class="form-group"><label>Master admin token</label><input type="password" id="adminTokenInput"></div>
+            <div class="modal-actions">
+                <button class="btn outline" onclick="document.getElementById('adminLoginModal').style.display='none'">Close</button>
+                <button class="btn primary" onclick="app.adminLogin()">Sign in</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- SaaS admin infrastructure settings -->
+    <div class="modal-backdrop" id="adminSettingsModal" style="display:none;">
+        <div class="modal" style="width:560px; max-width:95vw;">
+            <h2>Infrastructure settings</h2>
+            <div class="form-group">
+                <label>Primary LLM provider</label>
+                <select id="primaryLlmProvider" class="settings-select">
+                    <option value="ollama">Ollama (workstation)</option>
+                    <option value="deepseek">DeepSeek</option>
+                </select>
+            </div>
+            <div class="form-group"><label>Workstation Ollama URL</label><input type="text" id="adminOllamaUrl" class="settings-input"></div>
+            <div class="form-group"><label>Workstation Ollama Model</label><input type="text" id="adminOllamaModel" class="settings-input"></div>
+            <div class="form-group"><label>DeepSeek API Key</label><input type="password" id="adminDeepseekKey" class="settings-input" placeholder="configured / leave blank to keep"></div>
+            <div class="form-group"><label>DeepSeek Model</label><input type="text" id="adminDeepseekModel" class="settings-input"></div>
+            <div class="admin-section">
+                <h4>Embedding routing</h4>
+                <div class="form-group"><label>Primary Embedding URL (workstation Ollama, optional)</label><input type="text" id="adminPrimaryEmbedUrl" class="settings-input" placeholder="http://workstation:11434"></div>
+                <div class="form-group"><label>Fallback Embedding URL</label><input type="text" id="adminFallbackEmbedUrl" class="settings-input"></div>
+                <div class="form-group"><label>Embedding Model (must match primary &amp; fallback)</label><input type="text" id="adminEmbedModel" class="settings-input"></div>
+            </div>
+            <div class="modal-actions">
+                <button class="btn outline" onclick="document.getElementById('adminSettingsModal').style.display='none'">Close</button>
+                <button class="btn primary" onclick="app.saveAdminSettings()">Save</button>
             </div>
         </div>
     </div>
