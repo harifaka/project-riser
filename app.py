@@ -2312,6 +2312,11 @@ def index():
     return render_template('index.html')
 
 
+@app.route('/healthz', methods=['GET'])
+def healthz():
+    return jsonify({'status': 'ok'})
+
+
 @app.route('/api/stats', methods=['GET'])
 def get_stats():
     with state.lock:
@@ -2989,7 +2994,7 @@ def _mask_settings(settings, is_admin):
     return out
 
 
-_PUBLIC_PATHS = {'/', '/api/bootstrap', '/api/admin/login'}
+_PUBLIC_PATHS = {'/', '/healthz', '/api/bootstrap', '/api/admin/login'}
 
 
 @app.before_request
