@@ -11,6 +11,11 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
+# The listening port must match the Traefik route cloud-zephyr generates from
+# the `EXPOSE`/`PORT` hints in this file.
+ENV PORT=5000
+EXPOSE 5000
+
 # One worker process keeps exactly one background job-queue worker running;
 # --threads lets it serve concurrent HTTP requests on the 8 GB homeserver.
 CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "1", "--threads", "8", "--timeout", "300", "app:app"]
