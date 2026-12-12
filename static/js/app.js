@@ -39,19 +39,22 @@ const app = {
             this.mode = data.mode || 'local';
             this.isSaas = data.is_saas === true;
             this.isAdmin = data.is_admin === true;
+            this.authenticated = data.authenticated === true;
             this.githubLogin = data.github_login || null;
-            if (!this.isSaas) return;
+            if (!this.isSaas) return data;
             this.applySaasMode(data);
             if (!data.authenticated) {
                 document.getElementById('loginScreen').style.display = 'flex';
                 document.getElementById('loginOauthNote').textContent = data.oauth_configured
                     ? ''
                     : 'GitHub OAuth is not configured on this server.';
-                return;
+                return data;
             }
             document.getElementById('loginScreen').style.display = 'none';
+            return data;
         } catch (error) {
             console.warn('bootstrap failed', error);
+            return null;
         }
     },
     applySaasMode(data) {
@@ -905,13 +908,27 @@ const app = {
         }
     },
     async scanRepos() {
-        const token = localStorage.getItem('ghToken');
-        if(!token) return alert("Please configure GitHub PAT in settings.");
+        if (this.isSaas === undefined) {
+            await this.bootstrap();
+        }
+        let token = null;
+        if (this.isSaas) {
+            // SaaS sync uses the GitHub OAuth token stored server-side; a local
+            // PAT is never required (and the PAT input is hidden in this mode).
+            if (!this.authenticated || !this.githubLogin) {
+                return alert("Please sign in with GitHub to sync your repositories.");
+            }
+        } else {
+            token = localStorage.getItem('ghToken');
+            if (!token) return alert("Please configure GitHub PAT in settings.");
+        }
         const url = localStorage.getItem('ollamaUrl') || 'http://localhost:11434';
         const model = localStorage.getItem('ollamaModel') || 'llama3.1';
         document.getElementById('repoStatus').innerText = "Listing repositories...";
         try {
-            const data = await this.fetchJson('/api/github/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({token, ollama_url: url, ollama_model: model}) });
+            const payload = { ollama_url: url, ollama_model: model };
+            if (token) payload.token = token;
+            const data = await this.fetchJson('/api/github/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
             if (data.repos) {
                 this.renderRepoProgress(data);
                 this.renderRepos(data.repos, 'repoContainer');

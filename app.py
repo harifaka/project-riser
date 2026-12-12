@@ -1662,7 +1662,11 @@ class RepoAnalyzer:
         cached = state.repo_cache.get(repo_name)
         if cached:
             return cached
-        resp = requests.get(f'https://api.github.com/repos/{repo_name}/zipball', headers=self.headers)
+        resp = requests.get(
+            f'https://api.github.com/repos/{repo_name}/zipball',
+            headers=self.headers,
+            timeout=120,
+        )
         if resp.status_code == 200:
             state.repo_cache.put(repo_name, resp.content)
             return resp.content
@@ -2657,7 +2661,15 @@ def _build_repo_profiles(ordered, tag_fp, previous):
 
 def saas_scan_github():
     user_id = get_current_user()
-    token = riser_auth.get_user_access_token(user_id)
+    if user_id is None:
+        return jsonify({'error': 'authentication required'}), 401
+    try:
+        # SaaS sync always uses the GitHub OAuth token stored for the signed-in
+        # user; a request-body or settings PAT is never consulted.
+        token = riser_auth.get_user_access_token(user_id)
+    except Exception as exc:  # noqa: BLE001
+        state.log(f'[repo-sync] OAuth token lookup failed for user {user_id}: {exc}')
+        return jsonify({'error': 'GitHub token unavailable; please sign in again.'}), 401
     if not token:
         return jsonify({'error': 'GitHub token unavailable; please sign in again.'}), 401
     try:
@@ -3027,9 +3039,22 @@ def _saas_repo_analyze(job):
     user_id = int(job['user_id'])
     set_current_user(user_id)
     repo_id = job['payload'].get('repo_id')
-    token = riser_auth.get_user_access_token(user_id)
     repo = next((r for r in state.repos if str(r.get('id')) == str(repo_id)), None)
     if repo is None:
+        return
+    token = riser_auth.get_user_access_token(user_id)
+    if not token:
+        # The OAuth token can be missing after a sign-out or a failed decrypt.
+        # Fail the card instead of issuing unauthenticated GitHub requests.
+        state.log(f'[repo-sync] no GitHub OAuth token for user {user_id}; re-run the sync after signing in')
+        with state.lock:
+            repo['status'] = 'error'
+            remaining = any(r.get('status') in ('pending', 'analyzing') for r in state.repos)
+            if not remaining:
+                state.scan_in_progress = False
+                state.scan_finished_at = datetime.datetime.now(datetime.timezone.utc)
+        state.flush_scan_cache()
+        riser_jobs.update_progress(job['id'], 1.0, 'GitHub token unavailable; sign in again')
         return
     analyzer = RepoAnalyzer(token, None, None)
     analyzer.analyze(repo, generation=None)

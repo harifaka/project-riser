@@ -1,8 +1,11 @@
 """DB-independent tests for the SaaS features: chunking, MIXED detection,
 embedding routing (primary -> fallback), provider switching and chunked upload.
 """
+import datetime
 import io
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from riser import tagging
@@ -241,6 +244,112 @@ class ChunkedUploadTests(unittest.TestCase):
             self.assertEqual(mock_parse.call_args.args[0], b'{"chunk":1,"end":true}'.decode())
             # The parsed chat landed in state under its source file.
             self.assertTrue(any(c["id"] == "chat-1" for c in state.conversations))
+
+
+class GitHubSyncSaasTests(unittest.TestCase):
+    """SaaS GitHub sync must use the signed-in user's OAuth token, never a PAT."""
+
+    def setUp(self):
+        from app import SCAN_CACHE_PATH, app as flask_app, state
+
+        self.flask_app = flask_app
+        self.state = state
+        self._cache_backup = SCAN_CACHE_PATH.read_bytes() if SCAN_CACHE_PATH.exists() else None
+        self._saved = {
+            "repos": state.repos,
+            "stats": dict(state.stats),
+            "scan_log": list(state.scan_log),
+            "scan_in_progress": state.scan_in_progress,
+            "scan_started_at": state.scan_started_at,
+            "scan_finished_at": state.scan_finished_at,
+            "scan_generation": state.scan_generation,
+        }
+        state.repos = []
+
+    def tearDown(self):
+        from app import SCAN_CACHE_PATH
+
+        for name, value in self._saved.items():
+            setattr(self.state, name, value)
+        if self._cache_backup is None:
+            SCAN_CACHE_PATH.unlink(missing_ok=True)
+        else:
+            SCAN_CACHE_PATH.write_bytes(self._cache_backup)
+
+    def _client(self, user_id=None):
+        client = self.flask_app.test_client()
+        if user_id is not None:
+            with client.session_transaction() as session:
+                session["user_id"] = user_id
+        return client
+
+    def _fake_github(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        repo = SimpleNamespace(
+            id=101,
+            name="demo",
+            full_name="octocat/demo",
+            description="a demo repository",
+            size=42,
+            updated_at=now,
+            pushed_at=now,
+        )
+        fake_user = Mock()
+        fake_user.get_repos.return_value = [repo]
+        fake_github = Mock()
+        fake_github.get_user.return_value = fake_user
+        return fake_github
+
+    def test_authenticated_oauth_user_syncs_without_pat(self):
+        fake_github = self._fake_github()
+        with patch("app.riser_config.IS_SAAS", True), patch(
+            "app.riser_auth.get_user_access_token", return_value="oauth-token"
+        ) as token_lookup, patch("app.Github", return_value=fake_github) as github_ctor, patch(
+            "app.riser_jobs.enqueue"
+        ) as enqueue, patch.object(
+            self.state, "flush_scan_cache"
+        ):
+            response = self._client(7).post("/api/github/scan", json={})
+
+        self.assertEqual(response.status_code, 200)
+        token_lookup.assert_called_once_with(7)
+        github_ctor.assert_called_once_with("oauth-token")
+        # The worker job carries the repo id only; the token is re-resolved from
+        # the user's stored OAuth credential when the job runs.
+        enqueue.assert_called_once_with(
+            7, "repo_analyze", {"repo_id": 101}, "analyze octocat/demo"
+        )
+        self.assertEqual(response.get_json()["repo_count"], 1)
+
+    def test_saas_sync_without_oauth_token_asks_user_to_sign_in(self):
+        with patch("app.riser_config.IS_SAAS", True), patch(
+            "app.riser_auth.get_user_access_token", return_value=None
+        ), patch("app.Github") as github_ctor:
+            response = self._client(7).post("/api/github/scan", json={})
+
+        self.assertEqual(response.status_code, 401)
+        self.assertIn("sign in again", response.get_json()["error"])
+        github_ctor.assert_not_called()
+
+    def test_local_mode_still_requires_a_pat(self):
+        with patch("app.riser_config.IS_SAAS", False):
+            response = self._client().post("/api/github/scan", json={})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("token is required", response.get_json()["error"])
+
+    def test_frontend_pat_guard_only_runs_in_local_mode(self):
+        source = (Path(__file__).resolve().parents[1] / "static/js/app.js").read_text(
+            encoding="utf-8"
+        )
+        start = source.index("async scanRepos()")
+        body = source[start:source.index("async uploadChats", start)]
+        self.assertIn("if (this.isSaas)", body)
+        self.assertIn("sign in with GitHub", body)
+        self.assertLess(
+            body.index("if (this.isSaas)"),
+            body.index("localStorage.getItem('ghToken')"),
+        )
 
 
 if __name__ == "__main__":
