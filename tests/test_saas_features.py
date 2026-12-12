@@ -342,7 +342,7 @@ class GitHubSyncSaasTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1] / "static/js/app.js").read_text(
             encoding="utf-8"
         )
-        start = source.index("async scanRepos()")
+        start = source.index("async scanRepos(")
         body = source[start:source.index("async uploadChats", start)]
         self.assertIn("if (this.isSaas)", body)
         self.assertIn("sign in with GitHub", body)
@@ -350,6 +350,264 @@ class GitHubSyncSaasTests(unittest.TestCase):
             body.index("if (this.isSaas)"),
             body.index("localStorage.getItem('ghToken')"),
         )
+
+
+class SyncScopeTests(unittest.TestCase):
+    def _repo(self, repo_id, private=False):
+        return SimpleNamespace(id=repo_id, full_name=f"octo/repo-{repo_id}", private=private)
+
+    def test_missing_scopes_means_all(self):
+        from app import SYNC_SCOPES, _normalize_sync_scopes
+
+        self.assertEqual(_normalize_sync_scopes({}), list(SYNC_SCOPES))
+
+    def test_unknown_scopes_are_dropped_and_empty_is_kept_empty(self):
+        from app import _normalize_sync_scopes
+
+        self.assertEqual(
+            _normalize_sync_scopes({"scopes": ["public", "bogus", "shared"]}),
+            ["public", "shared"],
+        )
+        self.assertEqual(_normalize_sync_scopes({"scopes": []}), [])
+
+    def test_public_and_private_split_owned_repos(self):
+        from app import _discover_github_repos
+
+        public = self._repo(1)
+        private = self._repo(2, private=True)
+        user = Mock()
+
+        def get_repos(**kwargs):
+            affiliation = kwargs.get("affiliation")
+            return {
+                "owner": [public, private],
+                "organization_member": [self._repo(3)],
+                "collaborator": [self._repo(4), public],
+            }[affiliation]
+
+        user.get_repos.side_effect = get_repos
+
+        self.assertEqual([r.id for r in _discover_github_repos(user, ["public"])], [1])
+        self.assertEqual([r.id for r in _discover_github_repos(user, ["private"])], [2])
+        self.assertEqual(
+            [r.id for r in _discover_github_repos(user, ["organizations", "shared"])],
+            [3, 4, 1],
+        )
+        # A collaborator copy of an owned repo is de-duplicated.
+        self.assertEqual(
+            [r.id for r in _discover_github_repos(user, ["public", "shared"])],
+            [1, 4],
+        )
+
+    def test_empty_scope_selection_is_rejected(self):
+        from app import app as flask_app
+
+        with patch("app.riser_config.IS_SAAS", True), patch(
+            "app.riser_auth.get_user_access_token", return_value="oauth-token"
+        ), patch("app.Github") as github_ctor:
+            client = flask_app.test_client()
+            with client.session_transaction() as session:
+                session["user_id"] = 7
+            response = client.post("/api/github/scan", json={"scopes": []})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("scope", response.get_json()["error"].lower())
+        github_ctor.assert_not_called()
+
+
+class AbandonedDaysTests(unittest.TestCase):
+    def _repo(self, pushed_days, updated_days, repo_id=101):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        return SimpleNamespace(
+            id=repo_id,
+            name="demo",
+            full_name="octo/demo",
+            description="A demo repo",
+            size=10,
+            pushed_at=now - datetime.timedelta(days=pushed_days),
+            updated_at=now - datetime.timedelta(days=updated_days),
+        )
+
+    def test_pushed_at_wins_over_metadata_updated_at(self):
+        from app import _abandoned_days
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        repo = {
+            "pushed_at": (now - datetime.timedelta(days=2)).isoformat(),
+            "last_update": (now - datetime.timedelta(days=30)).isoformat(),
+        }
+        self.assertIn(_abandoned_days(repo), (1, 2))
+
+    def test_naive_timestamp_is_treated_as_utc(self):
+        from app import _abandoned_days
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        repo = {"pushed_at": (now - datetime.timedelta(days=3)).isoformat()}
+        self.assertEqual(_abandoned_days(repo), 3)
+
+    def test_missing_timestamp_never_falls_back_to_30(self):
+        from app import _abandoned_days
+
+        self.assertEqual(_abandoned_days({}), 0)
+
+    def test_build_profiles_uses_pushed_at_and_refreshes_cached_days(self):
+        from app import _build_repo_profiles, content_fingerprint
+
+        repo = self._repo(pushed_days=1, updated_days=30)
+        fingerprint = content_fingerprint(repo.id, repo.pushed_at, repo.size)
+        previous = {
+            str(repo.id): {
+                "id": repo.id,
+                "full_name": repo.full_name,
+                "name": repo.name,
+                "status": "ready",
+                "content_hash": fingerprint,
+                "tag_fingerprint": "tag-fp",
+                "days_abandoned": 30,
+            }
+        }
+
+        profiles, dirty = _build_repo_profiles([repo], "tag-fp", previous)
+
+        self.assertEqual(dirty, [])
+        self.assertIn(profiles[0]["days_abandoned"], (0, 1))
+        self.assertEqual(profiles[0]["pushed_at"], repo.pushed_at.isoformat())
+
+
+class RepoSummaryFallbackTests(unittest.TestCase):
+    def test_unusable_llm_summary_keeps_github_description(self):
+        from app import _summary_with_fallback
+
+        summary = _summary_with_fallback(
+            "No code extracted.", {"description": "A real GitHub description."}, "octo/demo"
+        )
+        self.assertEqual(summary, "A real GitHub description.")
+
+    def test_missing_description_uses_clean_name_heuristic(self):
+        from app import _summary_with_fallback
+
+        summary = _summary_with_fallback("", {}, "octo/fast-frame")
+        self.assertIn("fast frame", summary.lower())
+        self.assertNotIn("No code", summary)
+
+    def test_zip_analysis_without_snippets_does_not_overwrite_description(self):
+        import zipfile
+        from app import RepoAnalyzer, state
+
+        repo_data = {
+            "id": 101,
+            "full_name": "octo/demo",
+            "description": "A real GitHub description.",
+            "pushed_at": (
+                datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=2)
+            ).isoformat(),
+            "content_hash": "abc",
+        }
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("app.py", "print('hello')\n" * 5)
+
+        analyzer = RepoAnalyzer("token", None, None)
+        with patch("app.LLMService.ask", return_value="No code extracted."), patch(
+            "app.LayaDecisionService.score", return_value={}
+        ), patch.object(RepoAnalyzer, "_finish_repo") as finish:
+            analyzer._analyze_zip(repo_data, None, "octo/demo", buffer.getvalue())
+
+        fields = finish.call_args.args[2]
+        self.assertEqual(fields["description"], "A real GitHub description.")
+        self.assertIn(fields["days_abandoned"], (1, 2))
+        self.assertEqual(fields["status"], "ready")
+
+
+class RepoCardPayloadTests(unittest.TestCase):
+    def setUp(self):
+        from app import state
+
+        self.state = state
+        self._saved = {
+            "repos": state.repos,
+            "stats": dict(state.stats),
+            "scan_log": list(state.scan_log),
+            "scan_in_progress": state.scan_in_progress,
+        }
+        state.repos = []
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(self.state, name, value)
+
+    def test_scan_payload_keeps_name_status_and_description_for_every_card(self):
+        from app import _build_repo_profiles, content_fingerprint, scan_status_payload
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        pending = SimpleNamespace(
+            id=1, name="pending-repo", full_name="octo/pending-repo",
+            description="Pending description", size=10,
+            pushed_at=now - datetime.timedelta(days=1),
+            updated_at=now - datetime.timedelta(days=20),
+        )
+        ready = SimpleNamespace(
+            id=2, name="ready-repo", full_name="octo/ready-repo",
+            description="Ready description", size=20,
+            pushed_at=now - datetime.timedelta(days=40),
+            updated_at=now - datetime.timedelta(days=40),
+        )
+        previous = {
+            "2": {
+                "id": 2,
+                "name": "ready-repo",
+                "full_name": "octo/ready-repo",
+                "status": "ready",
+                "content_hash": content_fingerprint(ready.id, ready.pushed_at, ready.size),
+                "tag_fingerprint": "tag-fp",
+                "description": "Ready description",
+            }
+        }
+
+        profiles, _ = _build_repo_profiles([pending, ready], "tag-fp", previous)
+        self.state.repos = profiles
+        payload = scan_status_payload()
+        cards = {str(card["id"]): card for card in payload["repos"]}
+
+        self.assertEqual(cards["1"]["status"], "pending")
+        self.assertEqual(cards["2"]["status"], "ready")
+        for card in cards.values():
+            self.assertTrue(card["name"])
+            self.assertTrue(card["full_name"])
+            self.assertIn(card["status"], ("pending", "analyzing", "ready", "error"))
+            self.assertTrue(card["description"])
+            self.assertIn("days_abandoned", card)
+
+
+class FrontendRegressionTests(unittest.TestCase):
+    def _source(self):
+        return (Path(__file__).resolve().parents[1] / "static/js/app.js").read_text(
+            encoding="utf-8"
+        )
+
+    def test_render_merges_partial_poll_payload_and_normalizes_status(self):
+        source = self._source()
+        start = source.index("normalizeRepo(repo)")
+        body = source[start:source.index("openLinks(repoId)", start)]
+        self.assertIn("const previous = containerId === 'repoContainer'", body)
+        self.assertIn("const merged = { ...previous }", body)
+        self.assertIn("status.toUpperCase()", body)
+        self.assertIn("try {", body)
+        self.assertIn("Unable to render repo card", body)
+
+    def test_sync_scope_modal_hooks_exist(self):
+        source = self._source()
+        template = (
+            Path(__file__).resolve().parents[1] / "templates/index.html"
+        ).read_text(encoding="utf-8")
+        for scope in ("public", "private", "organizations", "shared"):
+            self.assertIn(f'value="{scope}"', template)
+        self.assertIn('id="syncScopeAll"', template)
+        self.assertIn("openSyncScopeModal", template)
+        self.assertIn("openSyncScopeModal()", source)
+        self.assertIn("startScopedSync()", source)
+        self.assertIn("scopes: selectedScopes", source)
+        self.assertIn("localStorage.setItem('syncScopes'", source)
 
 
 if __name__ == "__main__":

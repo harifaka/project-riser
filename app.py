@@ -1624,6 +1624,119 @@ class ChatAnalyzer:
         return extracted
 
 
+_USELESS_SUMMARIES = {
+    'no code extracted',
+    'unavailable',
+    'done',
+    'analysis failed',
+    'github repository',
+    'none',
+    'n/a',
+    's',
+    'm',
+    'l',
+    'xl',
+}
+
+
+def _abandoned_days(repo_data, now=None):
+    """Days since the last push/commit, always UTC-aware and never a fake 30."""
+    moment = None
+    for key in ('pushed_at', 'last_update', 'updated_at'):
+        moment = coerce_datetime(repo_data.get(key))
+        if moment is not None:
+            break
+    if moment is None:
+        return 0
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    return max(0, (now.astimezone(datetime.timezone.utc) - moment.astimezone(datetime.timezone.utc)).days)
+
+
+def _usable_summary(text):
+    cleaned = LLMService.clamp_description(text)
+    if not cleaned:
+        return ''
+    if cleaned.lower().strip(' .,:;!-') in _USELESS_SUMMARIES:
+        return ''
+    return cleaned
+
+
+def _summary_with_fallback(llm_text, repo_data, name):
+    """Keep a usable LLM summary; otherwise reuse the GitHub description."""
+    summary = _usable_summary(llm_text)
+    if summary:
+        return summary
+    existing = _usable_summary(repo_data.get('description'))
+    if existing:
+        return existing
+    pretty = re.sub(r'[-_]+', ' ', str(name or '').split('/')[-1]).strip()
+    if not pretty:
+        pretty = str(name or 'Repository')
+    return LLMService.clamp_description(f'{pretty} repository')
+
+
+SYNC_SCOPES = ('public', 'private', 'organizations', 'shared')
+
+
+def _normalize_sync_scopes(payload):
+    """Map the scope payload to the supported keys; missing means all repos."""
+    raw = payload.get('scopes') if isinstance(payload, dict) else None
+    if raw is None:
+        return list(SYNC_SCOPES)
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    normalized = []
+    for scope in raw:
+        key = str(scope or '').strip().lower()
+        if key in SYNC_SCOPES and key not in normalized:
+            normalized.append(key)
+    return normalized
+
+
+def _discover_github_repos(user, scopes):
+    """List the user's repos for the selected scopes, de-duplicated by repo id."""
+    scopes = set(scopes)
+    discovered = []
+    seen = set()
+
+    def add(items):
+        for repo in items:
+            repo_id = getattr(repo, 'id', None)
+            if repo_id is not None and repo_id in seen:
+                continue
+            if repo_id is not None:
+                seen.add(repo_id)
+            discovered.append(repo)
+
+    def owned():
+        return user.get_repos(
+            affiliation='owner', type='all', sort='updated', direction='desc'
+        )
+
+    if 'public' in scopes or 'private' in scopes:
+        for repo in owned():
+            is_private = bool(getattr(repo, 'private', False))
+            if (is_private and 'private' in scopes) or (not is_private and 'public' in scopes):
+                add([repo])
+    if 'organizations' in scopes:
+        add(
+            user.get_repos(
+                affiliation='organization_member', type='all', sort='updated', direction='desc'
+            )
+        )
+    if 'shared' in scopes:
+        add(
+            user.get_repos(
+                affiliation='collaborator', type='all', sort='updated', direction='desc'
+            )
+        )
+    return discovered
+
+
 class RepoAnalyzer:
     MENTAL_DEBT_PATTERNS = (
         r'(?i)\b(?:fixme|todo)\b',
@@ -1768,10 +1881,9 @@ class RepoAnalyzer:
         readme = (repo_context.get('readme') or '').strip()
         file_names = repo_context.get('files') or []
         text = ' '.join(filter(None, [repo_data.get('description') or '', readme]))
-        summary = LLMService.clamp_description(text or f'{name} repository', state.settings.get('description_word_budget', 18))
+        summary = _summary_with_fallback(text or '', repo_data, name)
         tags = LayaDecisionService().score(readme or text or name)
-        last_update = coerce_datetime(repo_data.get('last_update'))
-        days_abandoned = (datetime.datetime.now(datetime.timezone.utc) - last_update).days if last_update else 0
+        days_abandoned = _abandoned_days(repo_data)
         mood = LLMService.ask(f"Analyze the developer's mood from these commits. Are they FRUSTRATED, BORED, or DONE? Reply one word:\n{' '.join(repo_data.get('commits', []))}", self.ollama_url, self.ollama_model)
         tshirt = LLMService.ask(f"Estimate resurrection effort (S, M, L, XL) based on {len(file_names)} files and the README context. Reply with one letter/word only.", self.ollama_url, self.ollama_model)
         if not mood:
@@ -1877,11 +1989,17 @@ class RepoAnalyzer:
             mood_prompt = f"{mood_prompt}\nMental debt markers:\n{debt_hint}"
         mood = LLMService.ask(mood_prompt, self.ollama_url, self.ollama_model)
         tshirt = LLMService.ask(f"Estimate resurrection effort (S, M, L, XL) based on {data['custom_lines']} lines of code and {len(data['todos'])} TODOs. Reply with one letter/word only.", self.ollama_url, self.ollama_model)
-        desc = LLMService.ask(f"Write a summary of at most {state.settings.get('description_word_budget', 18)} words of this code:\n{' '.join(snippets)}", self.ollama_url, self.ollama_model) if snippets else 'No code extracted.'
-        desc = LLMService.clamp_description(desc, state.settings.get('description_word_budget', 18))
+        if snippets:
+            desc = LLMService.ask(
+                f"Write a summary of at most {state.settings.get('description_word_budget', 18)} words of this code:\n{' '.join(snippets)}",
+                self.ollama_url,
+                self.ollama_model,
+            )
+        else:
+            desc = ''
+        desc = _summary_with_fallback(desc, repo_data, name)
 
-        last_update = coerce_datetime(repo_data.get('last_update'))
-        days_abandoned = (datetime.datetime.now(datetime.timezone.utc) - last_update).days if last_update else 0
+        days_abandoned = _abandoned_days(repo_data)
         abandon_score = min(100, max(0, int((days_abandoned / 365) * 60 + (len(data['todos']) * 5) + (len(data['smells']) * 2))))
         tags = LayaDecisionService().score(' '.join(snippets) or name)
         if generation is not None and not state.is_current_scan(generation):
@@ -2610,6 +2728,8 @@ def _build_repo_profiles(ordered, tag_fp, previous):
         if not isinstance(size, int):
             size = 0
         pushed = pushed_at_of(r)
+        pushed_iso = pushed.isoformat() if isinstance(pushed, datetime.datetime) else None
+        days_abandoned = _abandoned_days({'pushed_at': pushed_iso, 'last_update': r.updated_at})
         fingerprint = content_fingerprint(r.id, pushed, size)
         cached = previous.get(str(r.id))
         cache_hit = bool(
@@ -2630,13 +2750,34 @@ def _build_repo_profiles(ordered, tag_fp, previous):
                 'content_hash': fingerprint,
                 'tag_fingerprint': tag_fp,
                 'cache_hit': True,
+                'pushed_at': pushed_iso,
+                'days_abandoned': days_abandoned,
             })
+            # Repair cards whose summary was replaced by the old
+            # "No code extracted." placeholder, and keep the abandonment score
+            # consistent with the refreshed push date.
+            profile['description'] = _summary_with_fallback(
+                profile.get('description'), {'description': repo_description}, repo_name
+            )
+            profile['abandon_score'] = min(
+                100,
+                max(
+                    0,
+                    int(
+                        (days_abandoned / 365) * 60
+                        + len(profile.get('todos') or []) * 5
+                        + len(profile.get('smells') or []) * 2
+                    ),
+                ),
+            )
         else:
             profile = {
                 'id': r.id,
                 'full_name': r.full_name,
                 'name': repo_name,
-                'description': (cached or {}).get('description') or repo_description or 'GitHub repository',
+                'description': _summary_with_fallback(
+                    (cached or {}).get('description'), {'description': repo_description}, repo_name
+                ),
                 'last_update': r.updated_at,
                 'updated_at': r.updated_at,
                 'size': size,
@@ -2645,6 +2786,8 @@ def _build_repo_profiles(ordered, tag_fp, previous):
                 'content_hash': fingerprint,
                 'tag_fingerprint': tag_fp,
                 'cache_hit': False,
+                'pushed_at': pushed_iso,
+                'days_abandoned': days_abandoned,
                 'custom_lines': (cached or {}).get('custom_lines'),
                 'abandon_score': (cached or {}).get('abandon_score'),
                 'secrets': (cached or {}).get('secrets'),
@@ -2672,14 +2815,18 @@ def saas_scan_github():
         return jsonify({'error': 'GitHub token unavailable; please sign in again.'}), 401
     if not token:
         return jsonify({'error': 'GitHub token unavailable; please sign in again.'}), 401
+    payload = request.get_json(silent=True) or {}
+    scopes = _normalize_sync_scopes(payload)
+    if not scopes:
+        return jsonify({'error': 'Select at least one repository scope.'}), 400
     try:
         g = Github(token)
         user = g.get_user()
-        repos = list(user.get_repos(type='all', sort='updated', direction='desc'))
+        repos = _discover_github_repos(user, scopes)
         ordered = sorted(repos, key=lambda r: (r.updated_at or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc), r.full_name.lower()), reverse=True)
 
         state.start_scan_generation()
-        state.log(f'[repo-sync] discovered {len(ordered)} repos via OAuth token')
+        state.log(f'[repo-sync] discovered {len(ordered)} repos via OAuth token (scopes: {", ".join(scopes)})')
         tag_fp = state.tag_fingerprint()
         previous = {str(repo.get('id')): repo for repo in state.repos}
         profiles, dirty = _build_repo_profiles(ordered, tag_fp, previous)
@@ -2716,15 +2863,18 @@ def scan_github():
     token = payload.get('token')
     if not token:
         return jsonify({'error': 'GitHub token is required.'}), 400
+    scopes = _normalize_sync_scopes(payload)
+    if not scopes:
+        return jsonify({'error': 'Select at least one repository scope.'}), 400
 
     try:
         g = Github(token)
         user = g.get_user()
-        repos = list(user.get_repos(type='all', sort='updated', direction='desc'))
+        repos = _discover_github_repos(user, scopes)
         ordered = sorted(repos, key=lambda r: (r.updated_at or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc), r.full_name.lower()), reverse=True)
 
         generation = state.start_scan_generation()
-        state.log(f'[repo-sync] discovered {len(ordered)} repos via GitHub token; beginning in-memory sync')
+        state.log(f'[repo-sync] discovered {len(ordered)} repos via GitHub token (scopes: {", ".join(scopes)}); beginning in-memory sync')
 
         analyzer = RepoAnalyzer(token, payload.get('ollama_url'), payload.get('ollama_model'))
         tag_fp = state.tag_fingerprint()

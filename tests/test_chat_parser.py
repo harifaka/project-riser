@@ -283,7 +283,15 @@ class ChatAnalyzerTests(unittest.TestCase):
         self.assertEqual(len(payload["repos"]), 2)
         self.assertEqual(payload["repos"][0]["full_name"], "octo/beta")
         self.assertEqual(payload["repos"][1]["full_name"], "octo/alpha")
-        user.get_repos.assert_called_once_with(type="all", sort="updated", direction="desc")
+        user.get_repos.assert_any_call(
+            affiliation="owner", type="all", sort="updated", direction="desc"
+        )
+        user.get_repos.assert_any_call(
+            affiliation="organization_member", type="all", sort="updated", direction="desc"
+        )
+        user.get_repos.assert_any_call(
+            affiliation="collaborator", type="all", sort="updated", direction="desc"
+        )
 
     @patch("app.requests.post")
     def test_llm_ask_fails_safe_when_model_is_unavailable(self, mock_post):

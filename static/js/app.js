@@ -1,6 +1,7 @@
 const app = {
     selectedRepos: new Set(),
     selectedChats: new Set(),
+    SYNC_SCOPES: ['public', 'private', 'organizations', 'shared'],
     tags: [],
     confidence: 70,
     assignTarget: 'repos',
@@ -907,9 +908,77 @@ const app = {
             alert(error.message || 'Unable to delete the tag.');
         }
     },
-    async scanRepos() {
+    readSyncScopes() {
+        try {
+            const saved = JSON.parse(localStorage.getItem('syncScopes') || 'null');
+            if (Array.isArray(saved)) {
+                const valid = saved.filter(scope => this.SYNC_SCOPES.includes(scope));
+                if (valid.length) return valid;
+            }
+        } catch (error) {
+            console.warn('Unable to read saved sync scopes:', error);
+        }
+        return [...this.SYNC_SCOPES];
+    },
+    saveSyncScopes(scopes) {
+        localStorage.setItem('syncScopes', JSON.stringify(scopes));
+    },
+    async openSyncScopeModal() {
         if (this.isSaas === undefined) {
             await this.bootstrap();
+        }
+        if (this.isSaas) {
+            if (!this.authenticated || !this.githubLogin) {
+                return alert("Please sign in with GitHub to sync your repositories.");
+            }
+        } else if (!localStorage.getItem('ghToken')) {
+            return alert("Please configure GitHub PAT in settings.");
+        }
+        const saved = this.readSyncScopes();
+        document.querySelectorAll('.sync-scope').forEach(box => {
+            box.checked = saved.includes(box.value);
+        });
+        this.updateSyncScopeAll();
+        document.getElementById('syncScopeModal').style.display = 'flex';
+    },
+    closeSyncScopeModal() {
+        document.getElementById('syncScopeModal').style.display = 'none';
+    },
+    toggleAllSyncScopes(checked) {
+        document.querySelectorAll('.sync-scope').forEach(box => {
+            box.checked = !!checked;
+        });
+        this.updateSyncScopeAll();
+    },
+    updateSyncScopeAll() {
+        const boxes = [...document.querySelectorAll('.sync-scope')];
+        const all = document.getElementById('syncScopeAll');
+        if (!all) return;
+        const checked = boxes.filter(box => box.checked).length;
+        all.checked = boxes.length > 0 && checked === boxes.length;
+        all.indeterminate = checked > 0 && checked < boxes.length;
+    },
+    selectedSyncScopes() {
+        return [...document.querySelectorAll('.sync-scope')]
+            .filter(box => box.checked)
+            .map(box => box.value);
+    },
+    async startScopedSync() {
+        const scopes = this.selectedSyncScopes();
+        if (!scopes.length) {
+            return alert('Select at least one repository scope.');
+        }
+        this.saveSyncScopes(scopes);
+        this.closeSyncScopeModal();
+        await this.scanRepos(scopes);
+    },
+    async scanRepos(scopes = null) {
+        if (this.isSaas === undefined) {
+            await this.bootstrap();
+        }
+        const selectedScopes = Array.isArray(scopes) && scopes.length ? scopes : this.readSyncScopes();
+        if (!selectedScopes.length) {
+            return alert('Select at least one repository scope.');
         }
         let token = null;
         if (this.isSaas) {
@@ -926,7 +995,7 @@ const app = {
         const model = localStorage.getItem('ollamaModel') || 'llama3.1';
         document.getElementById('repoStatus').innerText = "Listing repositories...";
         try {
-            const payload = { ollama_url: url, ollama_model: model };
+            const payload = { ollama_url: url, ollama_model: model, scopes: selectedScopes };
             if (token) payload.token = token;
             const data = await this.fetchJson('/api/github/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
             if (data.repos) {
@@ -1093,55 +1162,86 @@ const app = {
             status.innerText = `⚠️ ${error.message || 'Unable to start the conversation link pass.'}`;
         }
     },
+    normalizeRepo(repo) {
+        const raw = repo || {};
+        const fullName = String(raw.full_name || raw.name || '').trim();
+        const name = String(raw.name || fullName || 'Repository').trim() || 'Repository';
+        let status = String(raw.status || 'pending').trim().toLowerCase();
+        if (!['pending', 'analyzing', 'ready', 'error'].includes(status)) status = 'pending';
+        const description = String(raw.description || '').trim() || fullName || 'GitHub repository';
+        return {
+            ...raw,
+            name,
+            full_name: fullName || name,
+            status,
+            description,
+            tshirt: raw.tshirt || '…',
+            mood: raw.mood || '…',
+            linked_chats: Array.isArray(raw.linked_chats) ? raw.linked_chats : [],
+        };
+    },
     renderRepos(repos, containerId = 'repoContainer') {
         const c = document.getElementById(containerId);
         if (!c) return;
         if (containerId === 'repoContainer') this.repoMap = {};
         const seen = new Set();
-        repos.forEach(repo => {
-            const id = String(repo.id);
+        (Array.isArray(repos) ? repos : []).forEach(rawRepo => {
+            if (!rawRepo || rawRepo.id === undefined || rawRepo.id === null) return;
+            const id = String(rawRepo.id);
+            const previous = containerId === 'repoContainer' ? (this.repoMap[id] || {}) : {};
+            // Keep the last non-empty value for every field, so a partial poll
+            // response can never blank an already rendered card.
+            const merged = { ...previous };
+            Object.entries(rawRepo).forEach(([key, value]) => {
+                if (value !== undefined && value !== null && value !== '') merged[key] = value;
+            });
+            const repo = this.normalizeRepo(merged);
             if (containerId === 'repoContainer') this.repoMap[id] = repo;
             seen.add(id);
-            let card = c.querySelector(`[data-repo-id="${id}"]`);
-            if (!card) {
-                card = document.createElement('div');
-                card.className = 'card';
-                card.dataset.repoId = id;
-                card.innerHTML = `
-                    <label class="card-check"><input type="checkbox"></label>
-                    <h3 data-field="title"></h3>
-                    <div class="chip-row" data-field="status"></div>
-                    <div class="chip-row" data-field="badges"></div>
-                    <div class="chip-row" data-field="tags"></div>
-                    <div class="card-desc" data-field="description"></div>
-                    <button type="button" class="btn outline full links-btn"></button>
-                    <button class="btn outline full travel-btn" style="border-color:var(--primary); color:var(--primary);">⏳ Gen Time Travel Prompt</button>
+            try {
+                let card = c.querySelector(`[data-repo-id="${id}"]`);
+                if (!card) {
+                    card = document.createElement('div');
+                    card.className = 'card';
+                    card.dataset.repoId = id;
+                    card.innerHTML = `
+                        <label class="card-check"><input type="checkbox"></label>
+                        <h3 data-field="title"></h3>
+                        <div class="chip-row" data-field="status"></div>
+                        <div class="chip-row" data-field="badges"></div>
+                        <div class="chip-row" data-field="tags"></div>
+                        <div class="card-desc" data-field="description"></div>
+                        <button type="button" class="btn outline full links-btn"></button>
+                        <button class="btn outline full travel-btn" style="border-color:var(--primary); color:var(--primary);">⏳ Gen Time Travel Prompt</button>
+                    `;
+                    card.querySelector('input').addEventListener('change', (event) => {
+                        if (event.target.checked) this.selectedRepos.add(id);
+                        else this.selectedRepos.delete(id);
+                        this.updateBulk('repos');
+                    });
+                    card.querySelector('.links-btn').addEventListener('click', () => this.openLinks(id));
+                    card.querySelector('.travel-btn').addEventListener('click', (event) => this.generateTimeTravel(id, event));
+                    c.appendChild(card);
+                }
+                const title = String(repo.name || '').split('/').pop() || repo.full_name || 'Repository';
+                card.querySelector('[data-field="title"]').textContent = title;
+                const status = repo.status;
+                card.querySelector('[data-field="status"]').innerHTML = `<span class="badge status-${this.escape(status)}">${this.escape(status.toUpperCase())}${repo.cache_hit ? ' · cache' : ''}</span>`;
+                card.querySelector('[data-field="badges"]').innerHTML = `
+                    <span class="badge tshirt">Effort: ${this.escape(repo.tshirt)}</span>
+                    <span class="badge mood">Mood: ${this.escape(repo.mood)}</span>
                 `;
-                card.querySelector('input').addEventListener('change', (event) => {
-                    if (event.target.checked) this.selectedRepos.add(id);
-                    else this.selectedRepos.delete(id);
-                    this.updateBulk('repos');
-                });
-                card.querySelector('.links-btn').addEventListener('click', () => this.openLinks(id));
-                card.querySelector('.travel-btn').addEventListener('click', (event) => this.generateTimeTravel(id, event));
-                c.appendChild(card);
+                card.querySelector('[data-field="tags"]').innerHTML = this.visibleTags(repo).map(name => `<span class="badge">${this.escape(name)}</span>`).join('');
+                card.querySelector('[data-field="description"]').textContent = repo.description;
+                const links = repo.linked_chats;
+                const linkButton = card.querySelector('.links-btn');
+                linkButton.textContent = links.length === 1 ? '1 conversation' : `${links.length} conversations`;
+                const button = card.querySelector('.travel-btn');
+                button.disabled = status !== 'ready';
+                card.querySelector('input').checked = this.selectedRepos.has(id);
+            } catch (error) {
+                console.warn(`Unable to render repo card ${id}:`, error);
             }
-            const title = (repo.name || '').split('/').pop() || repo.name || '';
-            card.querySelector('[data-field="title"]').textContent = title;
-            const status = repo.status || 'pending';
-            card.querySelector('[data-field="status"]').innerHTML = `<span class="badge status-${status}">${status}${repo.cache_hit ? ' · cache' : ''}</span>`;
-            card.querySelector('[data-field="badges"]').innerHTML = `
-                <span class="badge tshirt">Effort: ${this.escape(repo.tshirt || '…')}</span>
-                <span class="badge mood">Mood: ${this.escape(repo.mood || '…')}</span>
-            `;
-            card.querySelector('[data-field="tags"]').innerHTML = this.visibleTags(repo).map(name => `<span class="badge">${this.escape(name)}</span>`).join('');
-            card.querySelector('[data-field="description"]').textContent = repo.description || '';
-            const links = repo.linked_chats || [];
-            const linkButton = card.querySelector('.links-btn');
-            linkButton.textContent = links.length === 1 ? '1 conversation' : `${links.length} conversations`;
-            const button = card.querySelector('.travel-btn');
-            button.disabled = status !== 'ready';
-            card.querySelector('input').checked = this.selectedRepos.has(id);
         });
         c.querySelectorAll('[data-repo-id]').forEach(card => {
             if (!seen.has(card.dataset.repoId)) card.remove();

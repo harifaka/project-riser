@@ -78,7 +78,7 @@
                     </div>
                     <div class="header-actions">
                         <button class="btn outline" onclick="app.linkConversations()">Link conversations</button>
-                        <button class="btn primary" onclick="app.scanRepos()">↻ Sync GitHub</button>
+                        <button class="btn primary" onclick="app.openSyncScopeModal()">↻ Sync GitHub</button>
                     </div>
                 </div>
                 <div id="repoProgress" class="progress-block" hidden>
@@ -254,6 +254,41 @@
                 <button class="btn outline" onclick="app.openLayaSettings()">Laya</button>
             </div>
             <div class="modal-actions"><button class="btn outline" onclick="app.toggleSettings()">Close</button><button class="btn primary" onclick="app.saveSettings()">Save Configuration</button></div>
+        </div>
+    </div>
+
+    <div class="modal-backdrop" id="syncScopeModal" style="display:none;">
+        <div class="modal">
+            <h2>Sync GitHub repositories</h2>
+            <p class="muted">Choose which repositories this scan should discover. Your last selection is remembered.</p>
+            <div class="form-group">
+                <label style="display:flex; align-items:center; gap:10px; font-weight:700;">
+                    <input type="checkbox" id="syncScopeAll" checked onchange="app.toggleAllSyncScopes(this.checked)">
+                    <span>All</span>
+                </label>
+            </div>
+            <div class="form-group" style="display:grid; gap:10px;">
+                <label style="display:flex; align-items:center; gap:10px;">
+                    <input type="checkbox" class="sync-scope" id="syncScopePublic" value="public" checked onchange="app.updateSyncScopeAll()">
+                    <span>Public <small class="muted">(owned public repos)</small></span>
+                </label>
+                <label style="display:flex; align-items:center; gap:10px;">
+                    <input type="checkbox" class="sync-scope" id="syncScopePrivate" value="private" checked onchange="app.updateSyncScopeAll()">
+                    <span>Private <small class="muted">(owned private repos)</small></span>
+                </label>
+                <label style="display:flex; align-items:center; gap:10px;">
+                    <input type="checkbox" class="sync-scope" id="syncScopeOrganizations" value="organizations" checked onchange="app.updateSyncScopeAll()">
+                    <span>Organizations / Groups <small class="muted">(organization member repos)</small></span>
+                </label>
+                <label style="display:flex; align-items:center; gap:10px;">
+                    <input type="checkbox" class="sync-scope" id="syncScopeShared" value="shared" checked onchange="app.updateSyncScopeAll()">
+                    <span>Shared / Collaborator <small class="muted">(repos shared with you)</small></span>
+                </label>
+            </div>
+            <div class="modal-actions">
+                <button class="btn outline" onclick="app.closeSyncScopeModal()">Cancel</button>
+                <button class="btn primary" onclick="app.startScopedSync()">Start sync</button>
+            </div>
         </div>
     </div>
 
