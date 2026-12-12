@@ -600,6 +600,16 @@ class FrontendRegressionTests(unittest.TestCase):
 
         self.assertEqual(flask_app.config["SEND_FILE_MAX_AGE_DEFAULT"], 0)
 
+    def test_template_cache_busts_static_assets(self):
+        template = (
+            Path(__file__).resolve().parents[1] / "templates/index.html"
+        ).read_text(encoding="utf-8")
+        self.assertIn("app.js?v={{ asset_version }}", template)
+        self.assertIn("style.css?v={{ asset_version }}", template)
+        from app import _asset_version
+
+        self.assertTrue(_asset_version().isdigit())
+
     def test_sync_scope_modal_hooks_exist(self):
         source = self._source()
         template = (

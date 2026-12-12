@@ -47,6 +47,23 @@ app.config['OUTPUT_FOLDER'] = 'output'
 app.config['MAX_CONTENT_LENGTH'] = 64 * 1024 * 1024  # chunked uploads stay far below this
 app.secret_key = riser_config.SECRET_KEY or os.urandom(24).hex()
 BASE_DIR = Path(__file__).resolve().parent
+
+
+def _asset_version():
+    """Cache-busting stamp so Cloudflare/browsers fetch new assets after a deploy."""
+    files = [
+        BASE_DIR / 'static' / 'js' / 'app.js',
+        BASE_DIR / 'static' / 'css' / 'style.css',
+    ]
+    stamps = [int(path.stat().st_mtime) for path in files if path.exists()]
+    return str(max(stamps) if stamps else 0)
+
+
+@app.context_processor
+def _asset_context():
+    return {'asset_version': _asset_version()}
+
+
 DATA_DIR = BASE_DIR / 'data'
 DATA_DIR.mkdir(exist_ok=True)
 TAGS_CACHE_PATH = DATA_DIR / 'tags.json'
