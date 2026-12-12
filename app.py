@@ -39,6 +39,9 @@ from riser import tagging as riser_tagging
 from riser.embeddings import get_embedding_service
 
 app = Flask(__name__)
+# Static assets revalidate on every load (ETag/304), so a deployed fix is never
+# hidden behind the old four-hour browser cache during an active session.
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 app.config['UPLOAD_FOLDER'] = 'uploads'
 app.config['OUTPUT_FOLDER'] = 'output'
 app.config['MAX_CONTENT_LENGTH'] = 64 * 1024 * 1024  # chunked uploads stay far below this

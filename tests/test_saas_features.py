@@ -595,6 +595,11 @@ class FrontendRegressionTests(unittest.TestCase):
         self.assertIn("try {", body)
         self.assertIn("Unable to render repo card", body)
 
+    def test_static_assets_revalidate_after_a_deploy(self):
+        from app import app as flask_app
+
+        self.assertEqual(flask_app.config["SEND_FILE_MAX_AGE_DEFAULT"], 0)
+
     def test_sync_scope_modal_hooks_exist(self):
         source = self._source()
         template = (
