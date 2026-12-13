@@ -784,6 +784,24 @@ class RepoControlEndpointTests(unittest.TestCase):
         self.assertEqual(enqueue.call_args.args[1], "repo_analyze")
         self.assertEqual(enqueue.call_args.args[2], {"repo_id": 5})
 
+    def test_worker_defers_markdown_vectors_to_a_docs_job(self):
+        import app as app_module
+
+        self.state.repos[0]["commit_sha"] = "bbb2222"
+        job = {"id": 33, "user_id": 7, "payload": {"repo_id": 5, "force_docs": False}}
+        with patch("app.riser_config.IS_SAAS", True), patch(
+            "app.riser_auth.get_user_access_token", return_value="token"
+        ), patch.object(app_module.RepoAnalyzer, "analyze") as analyze, patch(
+            "app.riser_store.repo_docs_commit", return_value=None
+        ), patch("app.riser_jobs.enqueue", return_value=34) as enqueue, patch.object(
+            self.state, "flush_scan_cache"
+        ), patch("app.riser_jobs.update_progress"):
+            app_module._saas_repo_analyze(job)
+
+        self.assertTrue(analyze.call_args.kwargs["defer_docs"])
+        self.assertEqual(enqueue.call_args.args[1], "repo_docs")
+        self.assertEqual(enqueue.call_args.args[2]["commit_sha"], "bbb2222")
+
 
 class ForceReanalyzeTests(unittest.TestCase):
     def test_global_force_flag_bypasses_the_cache(self):

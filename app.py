@@ -2019,7 +2019,7 @@ class RepoAnalyzer:
                     stack.add('api')
         return sorted(stack)
 
-    def analyze(self, repo_data, generation=None, force_docs=False):
+    def analyze(self, repo_data, generation=None, force_docs=False, defer_docs=False):
         name = repo_data['full_name']
         _LLM_FALLBACK_FLAG.used = False
         with state.work_gate:
@@ -2037,19 +2037,19 @@ class RepoAnalyzer:
                 repo_data['commits'] = messages
                 repo_data['commit_sha'] = commit_sha
                 if not state.settings.get('zip_processing_enabled', True):
-                    self._analyze_lightweight(repo_data, generation, name, force_docs=force_docs)
+                    self._analyze_lightweight(repo_data, generation, name, force_docs=force_docs, defer_docs=defer_docs)
                     return
                 zip_content = self.fetch_zip(name)
                 if not zip_content:
                     state.log(f'[repo-sync] skipped {name}: zip unavailable')
                     self._finish_repo(repo_data, generation, {'status': 'error', 'description': repo_data.get('description') or 'ZIP unavailable'})
                     return
-                self._analyze_zip(repo_data, generation, name, zip_content, force_docs=force_docs)
+                self._analyze_zip(repo_data, generation, name, zip_content, force_docs=force_docs, defer_docs=defer_docs)
             except Exception as exc:
                 state.log(f'[repo-sync] failed {name}: {exc}')
                 self._finish_repo(repo_data, generation, {'status': 'error', 'description': 'Analysis failed'})
 
-    def _analyze_lightweight(self, repo_data, generation, name, force_docs=False):
+    def _analyze_lightweight(self, repo_data, generation, name, force_docs=False, defer_docs=False):
         repo_context = self.fetch_readme_and_files(name)
         readme = (repo_context.get('readme') or '').strip()
         file_names = repo_context.get('files') or []
@@ -2063,7 +2063,7 @@ class RepoAnalyzer:
             mood = 'DONE'
         if not tshirt:
             tshirt = 'M'
-        if readme:
+        if readme and not defer_docs:
             try:
                 self._vectorize_markdown_docs(
                     repo_data,
@@ -2116,7 +2116,7 @@ class RepoAnalyzer:
         if flush_now:
             state.flush_scan_cache()
 
-    def _analyze_zip(self, repo_data, generation, name, zip_content, force_docs=False):
+    def _analyze_zip(self, repo_data, generation, name, zip_content, force_docs=False, defer_docs=False):
 
         data = {'todos': [], 'secrets': [], 'env_vars': set(), 'db_schemas': set(), 'tech_stack': [], 'custom_lines': 0, 'smells': [], 'endpoints': [], 'mental_debt': []}
         snippets = []
@@ -2190,7 +2190,8 @@ class RepoAnalyzer:
         if generation is not None and not state.is_current_scan(generation):
             return
         try:
-            self.vectorize_markdown(repo_data, zip_content, force=force_docs)
+            if not defer_docs:
+                self.vectorize_markdown(repo_data, zip_content, force=force_docs)
         except Exception as exc:
             state.log(f'[repo-docs] {name}: vectorization failed: {exc}')
 
@@ -3554,8 +3555,23 @@ def _saas_repo_analyze(job):
         return
     analyzer = RepoAnalyzer(token, None, None)
     force_docs = bool(job['payload'].get('force_docs'))
-    analyzer.analyze(repo, generation=None, force_docs=force_docs)
+    analyzer.analyze(repo, generation=None, force_docs=force_docs, defer_docs=True)
     state.flush_scan_cache()
+    commit_sha = repo.get('commit_sha')
+    try:
+        docs_current = (
+            commit_sha
+            and riser_store.repo_docs_commit(user_id, repo.get('id')) == commit_sha
+        )
+    except Exception:
+        docs_current = False
+    if commit_sha and not docs_current:
+        riser_jobs.enqueue(
+            user_id,
+            'repo_docs',
+            {'repo_id': repo.get('id'), 'commit_sha': commit_sha, 'force_docs': force_docs},
+            f"docs {repo.get('full_name')}",
+        )
     with state.lock:
         remaining = any(r.get('status') in ('pending', 'analyzing') for r in state.repos)
         if not remaining:
