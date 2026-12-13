@@ -93,7 +93,7 @@ class EmbeddingService:
             resp = requests.post(
                 f"{url}/api/embed",
                 json={"model": model, "input": list(texts)},
-                timeout=120,
+                timeout=300,
             )
             if resp.status_code == 200:
                 payload = resp.json() or {}
@@ -110,7 +110,7 @@ class EmbeddingService:
                 resp = requests.post(
                     f"{url}/api/embeddings",
                     json={"model": model, "prompt": text},
-                    timeout=120,
+                    timeout=300,
                 )
                 if resp.status_code != 200:
                     raise EmbeddingError(f"embedding HTTP {resp.status_code}")

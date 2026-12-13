@@ -668,7 +668,7 @@ class MarkdownVectorTests(unittest.TestCase):
         embedder.embed.side_effect = lambda texts, background=True: [[0.0] * 1024 for _ in texts]
         result = _embed_in_batches(embedder, ["text"] * 17)
         self.assertEqual(len(result), 17)
-        self.assertEqual([len(call.args[0]) for call in embedder.embed.call_args_list], [8, 8, 1])
+        self.assertEqual([len(call.args[0]) for call in embedder.embed.call_args_list], [2, 2, 2, 2, 2, 2, 2, 2, 1])
 
     def test_unchanged_commit_skips_embeddings_unless_forced(self):
         from app import RepoAnalyzer

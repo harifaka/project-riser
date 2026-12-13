@@ -1716,7 +1716,17 @@ MARKDOWN_SKIP_PARTS = (
 MARKDOWN_MAX_FILES = 40
 MARKDOWN_MAX_FILE_BYTES = 250_000
 MARKDOWN_MAX_TOTAL_CHARS = 450_000
-MARKDOWN_MAX_CHUNKS = 300
+MARKDOWN_MAX_CHUNKS = 8
+
+
+def _markdown_priority(path):
+    name = str(path or '').lower().rsplit('/', 1)[-1]
+    order = ('readme.md', 'agents.md', 'roadmap.md', 'todo.md', 'architecture.md', 'claude.md')
+    if name in order:
+        return order.index(name)
+    if str(path or '').lower().startswith('docs/'):
+        return 10
+    return 20
 
 
 def _analysis_model_label():
@@ -1748,7 +1758,11 @@ def extract_markdown_docs(zip_bytes):
     total_chars = 0
     try:
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
-            for info in archive.infolist():
+            infos = sorted(
+                archive.infolist(),
+                key=lambda info: (_markdown_priority(info.filename), info.filename),
+            )
+            for info in infos:
                 if len(docs) >= MARKDOWN_MAX_FILES or total_chars >= MARKDOWN_MAX_TOTAL_CHARS:
                     break
                 if info.is_dir() or info.file_size > MARKDOWN_MAX_FILE_BYTES:
@@ -1785,7 +1799,7 @@ def _chunk_markdown_docs(docs):
     return chunks
 
 
-def _embed_in_batches(embedder, texts, batch_size=8):
+def _embed_in_batches(embedder, texts, batch_size=2):
     """Keep Ollama requests small enough for the 8 GB homeserver to finish."""
     embeddings = []
     for start in range(0, len(texts), batch_size):
@@ -3043,7 +3057,10 @@ def saas_scan_github():
                 f"analyze {profile.get('full_name')}",
             )
         # One-time Markdown backfill for repos analyzed before doc vectors existed.
+        docs_queued = 0
         for profile in profiles:
+            if docs_queued >= 6:
+                break
             if not (profile.get('cache_hit') and profile.get('status') == 'ready'):
                 continue
             try:
@@ -3058,6 +3075,7 @@ def saas_scan_github():
                 {'repo_id': profile.get('id'), 'force_docs': False},
                 f"docs {profile.get('full_name')}",
             )
+            docs_queued += 1
         with state.lock:
             state.scan_in_progress = bool(dirty)
             if not dirty:
