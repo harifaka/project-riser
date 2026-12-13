@@ -3552,11 +3552,10 @@ def _saas_repo_docs(job):
     set_current_user(user_id)
     repo = next((r for r in state.repos if str(r.get('id')) == str(job['payload'].get('repo_id'))), None)
     if repo is None:
-        return
+        raise RuntimeError(f"repo {job['payload'].get('repo_id')} not loaded in worker state")
     token = riser_auth.get_user_access_token(user_id)
     if not token:
-        riser_jobs.update_progress(job['id'], 1.0, 'GitHub token unavailable; sign in again')
-        return
+        raise RuntimeError('GitHub token unavailable; sign in again')
     force = bool(job['payload'].get('force_docs'))
     if job['payload'].get('commit_sha'):
         repo['commit_sha'] = job['payload']['commit_sha']
@@ -3578,15 +3577,14 @@ def _saas_repo_docs(job):
     analyzer = RepoAnalyzer(token, None, None)
     zip_content = analyzer.fetch_zip(repo.get('full_name'))
     if not zip_content:
-        riser_jobs.update_progress(job['id'], 1.0, 'ZIP unavailable')
-        return
+        raise RuntimeError('ZIP unavailable')
     try:
         count = analyzer.vectorize_markdown(repo, zip_content, force=True)
         state.flush_scan_cache()
         riser_jobs.update_progress(job['id'], 1.0, f'vectorized {count} doc chunks')
     except Exception as exc:  # noqa: BLE001
         state.log(f'[repo-docs] resync failed for {repo.get("full_name")}: {exc}')
-        riser_jobs.update_progress(job['id'], 1.0, 'doc vectorization failed')
+        raise
 
 
 def _vectorize_chats(user_id, chat_ids, job_id):
