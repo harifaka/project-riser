@@ -1367,7 +1367,7 @@ const app = {
                 const title = String(repo.name || '').split('/').pop() || repo.full_name || 'Repository';
                 card.querySelector('[data-field="title"]').textContent = title;
                 const status = repo.status;
-                card.querySelector('[data-field="status"]').innerHTML = `<span class="badge status-${this.escape(status)}">${this.escape(status.toUpperCase())}${repo.cache_hit ? ' · cache' : ''}</span>`;
+                card.querySelector('[data-field="status"]').innerHTML = `<span class="badge status-${this.escape(status)}">${this.escape(status.toUpperCase())}${repo.cache_hit && status === 'ready' ? ' · cache' : ''}</span>`;
                 const modelBadge = repo.analyzed_model
                     ? `<span class="badge model" title="Analysis model">${this.escape(repo.analyzed_model)}</span>`
                     : '';

@@ -433,8 +433,8 @@ h1 {
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  min-height: 74px;
-  max-height: 86px;
+  min-height: 90px;
+  max-height: 92px;
 }
 
 .repo-card .chip-row { margin: 4px 0; }
