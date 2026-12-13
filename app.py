@@ -1716,7 +1716,7 @@ MARKDOWN_SKIP_PARTS = (
 MARKDOWN_MAX_FILES = 40
 MARKDOWN_MAX_FILE_BYTES = 250_000
 MARKDOWN_MAX_TOTAL_CHARS = 450_000
-MARKDOWN_MAX_CHUNKS = 8
+MARKDOWN_MAX_CHUNKS = 6
 
 
 def _markdown_priority(path):
@@ -1799,7 +1799,7 @@ def _chunk_markdown_docs(docs):
     return chunks
 
 
-def _embed_in_batches(embedder, texts, batch_size=2):
+def _embed_in_batches(embedder, texts, batch_size=1):
     """Keep Ollama requests small enough for the 8 GB homeserver to finish."""
     embeddings = []
     for start in range(0, len(texts), batch_size):
