@@ -4,6 +4,7 @@ embedding routing (primary -> fallback), provider switching and chunked upload.
 import datetime
 import io
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -623,6 +624,299 @@ class FrontendRegressionTests(unittest.TestCase):
         self.assertIn("startScopedSync()", source)
         self.assertIn("scopes: selectedScopes", source)
         self.assertIn("localStorage.setItem('syncScopes'", source)
+
+
+class MarkdownVectorTests(unittest.TestCase):
+    def _zip(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("README.md", "# Project\n\nA useful readme.")
+            archive.writestr("AGENTS.md", "# Agent rules\n\nAlways test.")
+            archive.writestr("docs/ROADMAP.MD", "# Roadmap\n\nPhase one.")
+            archive.writestr("node_modules/pkg/README.md", "excluded")
+            archive.writestr("vendor/lib.md", "excluded")
+            archive.writestr("dist/build.md", "excluded")
+            archive.writestr("src/app.py", "print('code')")
+        return buffer.getvalue()
+
+    def test_extracts_markdown_and_skips_dependency_folders(self):
+        from app import extract_markdown_docs
+
+        docs = extract_markdown_docs(self._zip())
+        paths = {doc["file_path"] for doc in docs}
+        self.assertIn("AGENTS.md", paths)
+        self.assertIn("README.md", paths)
+        self.assertIn("docs/ROADMAP.MD", paths)
+        self.assertFalse(any("node_modules" in path for path in paths))
+        self.assertFalse(any(path.startswith("vendor/") for path in paths))
+        self.assertFalse(any(path.startswith("dist/") for path in paths))
+        self.assertNotIn("src/app.py", paths)
+
+    def test_is_markdown_path_rejects_non_markdown_and_noise(self):
+        from app import _is_markdown_path
+
+        self.assertTrue(_is_markdown_path("AGENTS.md"))
+        self.assertTrue(_is_markdown_path("docs/Guide.Md"))
+        self.assertFalse(_is_markdown_path("src/app.py"))
+        self.assertFalse(_is_markdown_path("node_modules/x/README.md"))
+        self.assertFalse(_is_markdown_path(".git/COMMIT_EDITMSG.md"))
+
+    def test_unchanged_commit_skips_embeddings_unless_forced(self):
+        from app import RepoAnalyzer
+
+        analyzer = RepoAnalyzer("token", None, None)
+        repo_data = {"id": 5, "full_name": "octo/demo", "commit_sha": "abc1234"}
+        embedder = Mock()
+        with patch("app.riser_config.IS_SAAS", True), patch(
+            "app.get_current_user", return_value=7
+        ), patch("app.riser_store.repo_docs_commit", return_value="abc1234"), patch(
+            "app.get_embedding_service", return_value=embedder
+        ), patch("app.riser_store.replace_repo_docs") as store_docs:
+            count = analyzer.vectorize_markdown(repo_data, self._zip(), force=False)
+            self.assertEqual(count, 0)
+            embedder.embed.assert_not_called()
+            store_docs.assert_not_called()
+
+            embedder.embed.return_value = [[0.1] * 1024 for _ in range(3)]
+            count = analyzer.vectorize_markdown(repo_data, self._zip(), force=True)
+            self.assertGreater(count, 0)
+            self.assertTrue(embedder.embed.called)
+            self.assertTrue(store_docs.called)
+            self.assertEqual(store_docs.call_args.args[2][0]["embedding"][0], 0.1)
+
+
+class RepoControlEndpointTests(unittest.TestCase):
+    def setUp(self):
+        from app import state
+
+        self.state = state
+        self._repos = state.repos
+        self.repo = {
+            "id": 5,
+            "name": "demo",
+            "full_name": "octo/demo",
+            "status": "ready",
+            "content_hash": "old-hash",
+            "commit_sha": "aaa1111",
+            "description": "demo repo",
+            "pushed_at": "2026-12-01T00:00:00+00:00",
+            "updated_at": "2026-12-01T00:00:00+00:00",
+            "tags": {},
+        }
+        state.repos = [dict(self.repo)]
+
+    def tearDown(self):
+        self.state.repos = self._repos
+
+    def _client(self):
+        from app import app as flask_app
+
+        client = flask_app.test_client()
+        with client.session_transaction() as session:
+            session["user_id"] = 7
+        return client
+
+    def _snapshot(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        github_repo = SimpleNamespace(
+            full_name="octo/demo",
+            name="demo",
+            pushed_at=now,
+            size=42,
+            updated_at=now,
+        )
+        return github_repo, "bbb2222"
+
+    def test_resync_changed_repo_queues_analysis(self):
+        with patch("app.riser_config.IS_SAAS", True), patch(
+            "app.riser_auth.get_user_access_token", return_value="token"
+        ), patch("app._github_repo_snapshot", return_value=self._snapshot()), patch(
+            "app.riser_jobs.enqueue", return_value=17
+        ) as enqueue, patch.object(self.state, "flush_scan_cache"):
+            response = self._client().post("/api/repos/5/resync")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertTrue(body["changed"])
+        self.assertEqual(body["job"], "repo_analyze")
+        self.assertEqual(enqueue.call_args.args[1], "repo_analyze")
+        self.assertTrue(enqueue.call_args.args[2]["force_docs"])
+
+    def test_resync_unchanged_repo_refreshes_docs_only(self):
+        from app import content_fingerprint
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        snapshot = self._snapshot()
+        snapshot[0].pushed_at = now
+        self.state.repos[0]["content_hash"] = content_fingerprint(5, now, 42)
+        self.state.repos[0]["commit_sha"] = "bbb2222"
+        with patch("app.riser_config.IS_SAAS", True), patch(
+            "app.riser_auth.get_user_access_token", return_value="token"
+        ), patch("app._github_repo_snapshot", return_value=snapshot), patch(
+            "app.riser_jobs.enqueue", return_value=18
+        ) as enqueue, patch.object(self.state, "flush_scan_cache"):
+            response = self._client().post("/api/repos/5/resync")
+
+        body = response.get_json()
+        self.assertFalse(body["changed"])
+        self.assertEqual(body["job"], "repo_docs")
+        self.assertEqual(enqueue.call_args.args[1], "repo_docs")
+
+    def test_reanalyze_forces_analysis_job(self):
+        with patch("app.riser_config.IS_SAAS", True), patch(
+            "app.riser_auth.get_user_access_token", return_value="token"
+        ), patch("app.riser_jobs.enqueue", return_value=19) as enqueue, patch.object(
+            self.state, "flush_scan_cache"
+        ):
+            response = self._client().post("/api/repos/5/reanalyze")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["job"], "repo_analyze")
+        self.assertEqual(enqueue.call_args.args[1], "repo_analyze")
+        self.assertEqual(enqueue.call_args.args[2], {"repo_id": 5})
+
+
+class ForceReanalyzeTests(unittest.TestCase):
+    def test_global_force_flag_bypasses_the_cache(self):
+        from app import app as flask_app, state
+
+        saved = state.repos
+        state.repos = []
+        fake_user = Mock()
+        fake_user.get_repos.return_value = []
+        fake_github = Mock()
+        fake_github.get_user.return_value = fake_user
+        try:
+            with patch("app.riser_config.IS_SAAS", True), patch(
+                "app.riser_auth.get_user_access_token", return_value="token"
+            ), patch("app.Github", return_value=fake_github), patch(
+                "app._build_repo_profiles", return_value=([], [])
+            ) as build, patch.object(state, "flush_scan_cache"):
+                client = flask_app.test_client()
+                with client.session_transaction() as session:
+                    session["user_id"] = 7
+                response = client.post(
+                    "/api/github/scan",
+                    json={"scopes": ["public"], "force_reanalyze": True},
+                )
+        finally:
+            state.repos = saved
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(build.call_args.kwargs["force_reanalyze"])
+
+    def test_build_profiles_marks_cached_ready_repo_dirty_when_forced(self):
+        from app import _build_repo_profiles, content_fingerprint
+
+        now = datetime.datetime.now(datetime.timezone.utc)
+        repo = SimpleNamespace(
+            id=8, name="demo", full_name="octo/demo", description="demo",
+            size=10, pushed_at=now, updated_at=now,
+        )
+        fingerprint = content_fingerprint(8, now, 10)
+        previous = {
+            "8": {
+                "id": 8, "name": "demo", "full_name": "octo/demo", "status": "ready",
+                "content_hash": fingerprint, "tag_fingerprint": "tag-fp",
+            }
+        }
+
+        cached, dirty_cached = _build_repo_profiles([repo], "tag-fp", previous)
+        self.assertFalse(dirty_cached)
+        self.assertTrue(cached[0]["cache_hit"])
+
+        forced, dirty_forced = _build_repo_profiles(
+            [repo], "tag-fp", previous, force_reanalyze=True
+        )
+        self.assertEqual(len(dirty_forced), 1)
+        self.assertFalse(forced[0]["cache_hit"])
+        self.assertEqual(forced[0]["status"], "pending")
+
+
+class AnalysisMetadataTests(unittest.TestCase):
+    def test_zip_analysis_records_model_commit_and_timestamp(self):
+        from app import RepoAnalyzer
+
+        repo_data = {
+            "id": 11,
+            "full_name": "octo/demo",
+            "description": "A demo repo.",
+            "pushed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "content_hash": "abc",
+            "commit_sha": "deadbee",
+        }
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("app.py", "print('hello')\n" * 5)
+
+        with patch("app.LLMService.ask", return_value="DONE"), patch(
+            "app.LayaDecisionService.score", return_value={}
+        ), patch("app._analysis_model_label", return_value="ollama/test-model"), patch.object(
+            RepoAnalyzer, "_finish_repo"
+        ) as finish:
+            RepoAnalyzer("token", None, None)._analyze_zip(
+                repo_data, None, "octo/demo", buffer.getvalue()
+            )
+
+        fields = finish.call_args.args[2]
+        self.assertEqual(fields["analyzed_model"], "ollama/test-model")
+        self.assertEqual(fields["commit_sha"], "deadbee")
+        self.assertIn("analyzed_at", fields)
+
+
+class DashboardFrontendTests(unittest.TestCase):
+    def setUp(self):
+        self.source = (Path(__file__).resolve().parents[1] / "static/js/app.js").read_text(
+            encoding="utf-8"
+        )
+        self.template = (
+            Path(__file__).resolve().parents[1] / "templates/index.html"
+        ).read_text(encoding="utf-8")
+        self.css = (Path(__file__).resolve().parents[1] / "static/css/style.css").read_text(
+            encoding="utf-8"
+        )
+
+    def test_initial_load_hydrates_cache_then_polls(self):
+        start = self.source.index("init()")
+        body = self.source[start:self.source.index("async bootstrap", start)]
+        self.assertIn("this.setLoading(true)", body)
+        self.assertIn("this.hydrateSnapshot()", body)
+        self.assertIn("this.pollData()", body)
+        self.assertIn("this.bootstrap().then", body)
+
+    def test_snapshot_is_scoped_and_cleared_on_sign_out(self):
+        self.assertIn("riser:dashboard:v1:", self.source)
+        self.assertIn("saveSnapshot(stats", self.source)
+        self.assertIn("clearSnapshot()", self.source)
+        signout = self.source[self.source.index("signOut()"):]
+        self.assertIn("this.clearSnapshot()", signout[:300])
+
+    def test_card_footer_and_repo_actions_exist(self):
+        self.assertIn("card-footer", self.source)
+        self.assertIn("card-icon-actions", self.source)
+        self.assertIn("resyncRepo(id)", self.source)
+        self.assertIn("reanalyzeRepo(id)", self.source)
+        self.assertIn("action === 'resync'", self.source)
+        self.assertIn("/${encodeURIComponent(id)}/${action}`", self.source)
+        self.assertIn("display: flex", self.css)
+        self.assertIn("flex-direction: column", self.css)
+        self.assertIn("-webkit-line-clamp: 3", self.css)
+        self.assertIn("margin-top: auto", self.css)
+
+    def test_force_reanalyze_and_scope_layout_hooks(self):
+        self.assertIn('id="syncForceReanalyze"', self.template)
+        self.assertIn("force_reanalyze", self.source)
+        self.assertIn("scope-list", self.template)
+        self.assertIn("align-items: flex-start", self.css)
+
+    def test_dark_scrollbars_are_styled(self):
+        self.assertIn("::-webkit-scrollbar-thumb", self.css)
+        self.assertIn("scrollbar-color", self.css)
+        self.assertIn("scrollbar-width", self.css)
+
+    def test_repo_doc_search_badge_is_rendered(self):
+        self.assertIn("results.repo_docs", self.source)
+        self.assertIn("Repo Doc", self.source)
 
 
 if __name__ == "__main__":

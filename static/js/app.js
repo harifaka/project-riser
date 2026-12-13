@@ -23,8 +23,12 @@ const app = {
         this.resolveOllamaUrl();
         this.restoreDirectoryHandles();
         this.listChatFiles();
+        this.setLoading(true);
         this.loadSettings();
-        this.bootstrap();
+        this.bootstrap().then(() => {
+            this.hydrateSnapshot();
+            this.pollData();
+        });
         setInterval(() => {
             if (this.currentTab === 'repos' || this.currentTab === 'laya') {
                 this.pollData();
@@ -41,6 +45,8 @@ const app = {
             this.isSaas = data.is_saas === true;
             this.isAdmin = data.is_admin === true;
             this.authenticated = data.authenticated === true;
+            this.userId = data.user_id ?? null;
+            this.cacheScope = data.is_saas ? (data.user_id ? `user:${data.user_id}` : 'anon') : 'local';
             this.githubLogin = data.github_login || null;
             if (!this.isSaas) return data;
             this.applySaasMode(data);
@@ -73,6 +79,89 @@ const app = {
         }
         const adminButton = document.getElementById('settingsAdminButton');
         if (adminButton) adminButton.style.display = this.isAdmin ? 'block' : 'none';
+    },
+    setLoading(active) {
+        const loader = document.getElementById('repoLoading');
+        if (loader) loader.hidden = !active;
+        const grid = document.getElementById('repoContainer');
+        if (grid) grid.classList.toggle('is-loading', active);
+        document.querySelectorAll('.stat-card strong').forEach(el => {
+            el.classList.toggle('stat-loading', active);
+        });
+    },
+    cacheKey() {
+        const scope = this.cacheScope || (this.isSaas ? 'anon' : 'local');
+        return `riser:dashboard:v1:${scope}`;
+    },
+    snapshotRepo(repo) {
+        return {
+            id: repo.id,
+            name: repo.name,
+            full_name: repo.full_name,
+            status: repo.status,
+            description: repo.description,
+            tshirt: repo.tshirt,
+            mood: repo.mood,
+            tags: repo.tags || {},
+            manual_tags: repo.manual_tags || [],
+            linked_chats: (repo.linked_chats || []).map(link => ({
+                chat_id: link.chat_id,
+                fingerprint: link.fingerprint,
+                score: link.score,
+                reason: link.reason,
+                title: link.title,
+                pinned: link.pinned,
+                available: link.available,
+            })),
+            days_abandoned: repo.days_abandoned,
+            cache_hit: repo.cache_hit,
+            analyzed_model: repo.analyzed_model,
+            commit_sha: repo.commit_sha,
+            content_hash: repo.content_hash,
+            pushed_at: repo.pushed_at,
+        };
+    },
+    saveSnapshot(stats, repos) {
+        if (this.isSaas && !this.authenticated) return;
+        try {
+            const payload = {
+                saved_at: Date.now(),
+                dead_loc: stats.total_loc ?? 0,
+                dead_repos: stats.abandoned_count ?? 0,
+                repos: (repos || []).map(repo => this.snapshotRepo(repo)),
+            };
+            localStorage.setItem(this.cacheKey(), JSON.stringify(payload));
+        } catch (error) {
+            console.warn('Unable to save dashboard snapshot:', error);
+        }
+    },
+    hydrateSnapshot() {
+        if (this.isSaas && !this.authenticated) return false;
+        let cached = null;
+        try {
+            cached = JSON.parse(localStorage.getItem(this.cacheKey()) || 'null');
+        } catch (error) {
+            cached = null;
+        }
+        if (!cached || !Array.isArray(cached.repos)) return false;
+        document.getElementById('statLoc').innerText = cached.dead_loc ?? 0;
+        document.getElementById('statDead').innerText = cached.dead_repos ?? 0;
+        this.renderRepos(cached.repos, 'repoContainer');
+        this.renderRepos(
+            cached.repos.filter(repo => repo.status === 'ready' || Object.keys(repo.tags || {}).length),
+            'layaContainer'
+        );
+        this.setLoading(false);
+        return true;
+    },
+    clearSnapshot() {
+        try {
+            Object.keys(localStorage)
+                .filter(key => key.startsWith('riser:dashboard:v1:'))
+                .forEach(key => localStorage.removeItem(key));
+        } catch (error) {
+            console.warn('Unable to clear dashboard snapshot:', error);
+        }
     },
     async fetchJson(url, options = {}) {
         const response = await fetch(url, options);
@@ -939,6 +1028,8 @@ const app = {
             box.checked = saved.includes(box.value);
         });
         this.updateSyncScopeAll();
+        const force = document.getElementById('syncForceReanalyze');
+        if (force) force.checked = localStorage.getItem('syncForceReanalyze') === '1';
         document.getElementById('syncScopeModal').style.display = 'flex';
     },
     closeSyncScopeModal() {
@@ -968,11 +1059,14 @@ const app = {
         if (!scopes.length) {
             return alert('Select at least one repository scope.');
         }
+        const forceBox = document.getElementById('syncForceReanalyze');
+        const forceReanalyze = !!(forceBox && forceBox.checked);
         this.saveSyncScopes(scopes);
+        localStorage.setItem('syncForceReanalyze', forceReanalyze ? '1' : '0');
         this.closeSyncScopeModal();
-        await this.scanRepos(scopes);
+        await this.scanRepos(scopes, forceReanalyze);
     },
-    async scanRepos(scopes = null) {
+    async scanRepos(scopes = null, forceReanalyze = false) {
         if (this.isSaas === undefined) {
             await this.bootstrap();
         }
@@ -995,7 +1089,7 @@ const app = {
         const model = localStorage.getItem('ollamaModel') || 'llama3.1';
         document.getElementById('repoStatus').innerText = "Listing repositories...";
         try {
-            const payload = { ollama_url: url, ollama_model: model, scopes: selectedScopes };
+            const payload = { ollama_url: url, ollama_model: model, scopes: selectedScopes, force_reanalyze: !!forceReanalyze };
             if (token) payload.token = token;
             const data = await this.fetchJson('/api/github/scan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
             if (data.repos) {
@@ -1006,6 +1100,42 @@ const app = {
             document.getElementById('repoStatus').innerText = data.error || '';
         } catch (error) {
             document.getElementById('repoStatus').innerText = `⚠️ ${error.message || 'Unable to sync repositories.'}`;
+        }
+    },
+    async resyncRepo(id) {
+        return this.triggerRepoAction(id, 'resync');
+    },
+    async reanalyzeRepo(id) {
+        return this.triggerRepoAction(id, 'reanalyze');
+    },
+    async triggerRepoAction(id, action) {
+        const card = document.querySelector(`[data-repo-id="${String(id)}"]`);
+        const button = card ? card.querySelector(action === 'resync' ? '.resync-btn' : '.reanalyze-btn') : null;
+        const label = action === 'resync' ? 'Resyncing repository…' : 'Re-evaluating repository…';
+        const status = document.getElementById('repoStatus');
+        if (status) status.innerText = label;
+        if (button) button.disabled = true;
+        try {
+            const body = {
+                ollama_url: localStorage.getItem('ollamaUrl') || 'http://localhost:11434',
+                ollama_model: localStorage.getItem('ollamaModel') || 'llama3.1',
+            };
+            if (!this.isSaas) body.token = localStorage.getItem('ghToken') || '';
+            const data = await this.fetchJson(`/api/repos/${encodeURIComponent(id)}/${action}`, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(body),
+            });
+            if (status) {
+                status.innerText = data.changed === false
+                    ? 'Repository unchanged — refreshing Markdown vectors.'
+                    : `${action === 'resync' ? 'Resync' : 'Re-evaluation'} queued.`;
+            }
+            await this.pollData();
+        } catch (error) {
+            if (status) status.innerText = `⚠️ ${error.message || 'Unable to queue the repository job.'}`;
+        } finally {
+            if (button) button.disabled = false;
         }
     },
     async uploadChats(sourceType = null) {
@@ -1104,10 +1234,13 @@ const app = {
             this.renderLinkProgress(rData);
             this.renderRepos(rData.repos || [], 'repoContainer');
             this.renderRepos((rData.repos || []).filter(repo => repo.status === 'ready' || Object.keys(repo.tags || {}).length), 'layaContainer');
+            this.setLoading(false);
+            this.saveSnapshot(stats, rData.repos || []);
             if (document.getElementById('chatsTab').style.display !== 'none') {
                 await this.pollChats();
             }
         } catch (error) {
+            this.setLoading(false);
             console.warn('Unable to refresh repo state:', error.message || error);
         }
     },
@@ -1202,7 +1335,7 @@ const app = {
                 let card = c.querySelector(`[data-repo-id="${id}"]`);
                 if (!card) {
                     card = document.createElement('div');
-                    card.className = 'card';
+                    card.className = 'card repo-card';
                     card.dataset.repoId = id;
                     card.innerHTML = `
                         <label class="card-check"><input type="checkbox"></label>
@@ -1211,8 +1344,14 @@ const app = {
                         <div class="chip-row" data-field="badges"></div>
                         <div class="chip-row" data-field="tags"></div>
                         <div class="card-desc" data-field="description"></div>
-                        <button type="button" class="btn outline full links-btn"></button>
-                        <button class="btn outline full travel-btn" style="border-color:var(--primary); color:var(--primary);">⏳ Gen Time Travel Prompt</button>
+                        <div class="card-footer">
+                            <button type="button" class="btn outline full links-btn"></button>
+                            <button type="button" class="btn outline full travel-btn" style="border-color:var(--primary); color:var(--primary);">⏳ Gen Time Travel Prompt</button>
+                            <div class="card-icon-actions">
+                                <button type="button" class="icon-action resync-btn" title="Resync repository (fetch latest metadata and ZIP)">↻ <span>Resync</span></button>
+                                <button type="button" class="icon-action reanalyze-btn" title="Re-evaluate with the current LLM model">✦ <span>Re-evaluate</span></button>
+                            </div>
+                        </div>
                     `;
                     card.querySelector('input').addEventListener('change', (event) => {
                         if (event.target.checked) this.selectedRepos.add(id);
@@ -1221,15 +1360,24 @@ const app = {
                     });
                     card.querySelector('.links-btn').addEventListener('click', () => this.openLinks(id));
                     card.querySelector('.travel-btn').addEventListener('click', (event) => this.generateTimeTravel(id, event));
+                    card.querySelector('.resync-btn').addEventListener('click', () => this.resyncRepo(id));
+                    card.querySelector('.reanalyze-btn').addEventListener('click', () => this.reanalyzeRepo(id));
                     c.appendChild(card);
                 }
                 const title = String(repo.name || '').split('/').pop() || repo.full_name || 'Repository';
                 card.querySelector('[data-field="title"]').textContent = title;
                 const status = repo.status;
                 card.querySelector('[data-field="status"]').innerHTML = `<span class="badge status-${this.escape(status)}">${this.escape(status.toUpperCase())}${repo.cache_hit ? ' · cache' : ''}</span>`;
+                const modelBadge = repo.analyzed_model
+                    ? `<span class="badge model" title="Analysis model">${this.escape(repo.analyzed_model)}</span>`
+                    : '';
+                const commitBadge = repo.commit_sha
+                    ? `<span class="badge commit" title="Analyzed commit">${this.escape(String(repo.commit_sha).slice(0, 7))}</span>`
+                    : '';
                 card.querySelector('[data-field="badges"]').innerHTML = `
                     <span class="badge tshirt">Effort: ${this.escape(repo.tshirt)}</span>
                     <span class="badge mood">Mood: ${this.escape(repo.mood)}</span>
+                    ${modelBadge}${commitBadge}
                 `;
                 card.querySelector('[data-field="tags"]').innerHTML = this.visibleTags(repo).map(name => `<span class="badge">${this.escape(name)}</span>`).join('');
                 card.querySelector('[data-field="description"]').textContent = repo.description;
@@ -1538,6 +1686,7 @@ const app = {
         }
     },
     signOut() {
+        this.clearSnapshot();
         const path = this.isAdmin ? '/api/admin/logout' : '/auth/logout';
         if (this.isAdmin) {
             this.fetchJson(path, { method: 'POST' }).then(() => window.location.reload());
@@ -1597,16 +1746,25 @@ const app = {
             const results = (data.results || {});
             const chats = results.chats || [];
             const repos = results.repos || [];
-            if (!chats.length && !repos.length) {
+            const repoDocs = results.repo_docs || [];
+            if (!chats.length && !repos.length && !repoDocs.length) {
                 host.innerHTML = '<div class="muted">No matches.</div>';
                 return;
             }
+            const dateLabel = value => value ? String(value).slice(0, 10) : '';
             host.innerHTML = [
                 ...repos.map(r => `
                     <div class="search-result" data-repo="${this.escape(r.id)}">
                         <div><strong>📦 ${this.escape(r.full_name || '')}</strong>
                         <div class="muted">${this.escape(r.description || '')}</div></div>
                         <span class="match">repo</span>
+                    </div>`),
+                ...repoDocs.map(d => `
+                    <div class="search-result" data-repo="${this.escape(d.repo_id)}">
+                        <div><strong>📄 ${this.escape(d.full_name || '')} · ${this.escape(d.file_path || '')}</strong>
+                        <div class="muted">${this.escape((d.text || '').slice(0, 220))}</div>
+                        <div class="muted">${this.escape(dateLabel(d.pushed_at))}${d.commit_sha ? ' · ' + this.escape(String(d.commit_sha).slice(0, 7)) : ''}</div></div>
+                        <span class="match">📄 Repo Doc</span>
                     </div>`),
                 ...chats.map(c => `
                     <div class="search-result" data-chat="${this.escape(c.id)}">

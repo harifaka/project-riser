@@ -33,11 +33,11 @@
             <div class="stats-grid">
                 <div class="stat-card">
                     <span>Dead LoC</span>
-                    <strong id="statLoc">0</strong>
+                    <strong id="statLoc">—</strong>
                 </div>
                 <div class="stat-card">
                     <span>Dead Repos</span>
-                    <strong id="statDead" class="danger">0</strong>
+                    <strong id="statDead" class="danger">—</strong>
                 </div>
             </div>
 
@@ -99,7 +99,11 @@
                     <button class="btn outline" onclick="app.openAssign('repos')">Assign tags</button>
                     <button class="btn outline" onclick="app.clearSelection('repos')">Clear</button>
                 </div>
-                <div class="grid scroll-grid" id="repoContainer"></div>
+                <div id="repoLoading" class="loading-state">
+                    <span class="spinner" aria-hidden="true"></span>
+                    <span>Loading repositories…</span>
+                </div>
+                <div class="grid scroll-grid is-loading" id="repoContainer"></div>
             </div>
 
             <div class="main-content" id="layaTab" style="display:none;">
@@ -141,7 +145,7 @@
                 </div>
                 <div id="chatStatus" class="status-text"></div>
                 <div class="search-bar">
-                    <input type="search" id="corpusSearch" placeholder="Search chats… (keyword or AI semantic)" onkeydown="if(event.key==='Enter')app.searchCorpus()">
+                    <input type="search" id="corpusSearch" placeholder="Search chats and repo docs… (keyword or AI semantic)" onkeydown="if(event.key==='Enter')app.searchCorpus()">
                     <select id="corpusSearchMode" class="settings-select" style="width:auto; margin-top:0;">
                         <option value="semantic">AI semantic</option>
                         <option value="keyword">Keyword</option>
@@ -262,27 +266,33 @@
             <h2>Sync GitHub repositories</h2>
             <p class="muted">Choose which repositories this scan should discover. Your last selection is remembered.</p>
             <div class="form-group">
-                <label style="display:flex; align-items:center; gap:10px; font-weight:700;">
+                <label class="scope-option scope-all">
                     <input type="checkbox" id="syncScopeAll" checked onchange="app.toggleAllSyncScopes(this.checked)">
                     <span>All</span>
                 </label>
             </div>
-            <div class="form-group" style="display:grid; gap:10px;">
-                <label style="display:flex; align-items:center; gap:10px;">
+            <div class="form-group scope-list">
+                <label class="scope-option">
                     <input type="checkbox" class="sync-scope" id="syncScopePublic" value="public" checked onchange="app.updateSyncScopeAll()">
                     <span>Public <small class="muted">(owned public repos)</small></span>
                 </label>
-                <label style="display:flex; align-items:center; gap:10px;">
+                <label class="scope-option">
                     <input type="checkbox" class="sync-scope" id="syncScopePrivate" value="private" checked onchange="app.updateSyncScopeAll()">
                     <span>Private <small class="muted">(owned private repos)</small></span>
                 </label>
-                <label style="display:flex; align-items:center; gap:10px;">
+                <label class="scope-option">
                     <input type="checkbox" class="sync-scope" id="syncScopeOrganizations" value="organizations" checked onchange="app.updateSyncScopeAll()">
                     <span>Organizations / Groups <small class="muted">(organization member repos)</small></span>
                 </label>
-                <label style="display:flex; align-items:center; gap:10px;">
+                <label class="scope-option">
                     <input type="checkbox" class="sync-scope" id="syncScopeShared" value="shared" checked onchange="app.updateSyncScopeAll()">
                     <span>Shared / Collaborator <small class="muted">(repos shared with you)</small></span>
+                </label>
+            </div>
+            <div class="form-group">
+                <label class="scope-option">
+                    <input type="checkbox" id="syncForceReanalyze">
+                    <span>Force re-analyze unchanged repos <small class="muted">(useful after switching LLM model)</small></span>
                 </label>
             </div>
             <div class="modal-actions">

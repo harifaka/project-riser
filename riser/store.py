@@ -361,6 +361,149 @@ def list_chunks(user_id: int, chat_id: str) -> List[dict]:
 
 
 # --------------------------------------------------------------------------
+# Repository Markdown docs (pgvector)
+# --------------------------------------------------------------------------
+def replace_repo_docs(
+    user_id: int,
+    repo_id: int,
+    docs: List[dict],
+    commit_sha: Optional[str] = None,
+    pushed_at: Optional[str] = None,
+) -> None:
+    """Replace one repo's doc chunks; raw files never leave RAM."""
+    pg.ensure_schema()
+    pg.execute(
+        "DELETE FROM repo_docs WHERE user_id = %s AND repo_id = %s",
+        (user_id, repo_id),
+    )
+    for doc in docs:
+        embedding = doc.get("embedding")
+        if not embedding:
+            continue
+        pg.execute(
+            "INSERT INTO repo_docs "
+            "(user_id, repo_id, file_path, chunk_index, text, embedding, commit_sha, pushed_at) "
+            "VALUES (%s,%s,%s,%s,%s,%s::vector,%s,%s)",
+            (
+                user_id,
+                int(repo_id),
+                doc.get("file_path") or "README.md",
+                int(doc.get("chunk_index") or 0),
+                doc.get("text") or "",
+                pg.vec_literal(embedding),
+                commit_sha,
+                pushed_at,
+            ),
+        )
+
+
+def repo_docs_commit(user_id: int, repo_id: int) -> Optional[str]:
+    pg.ensure_schema()
+    row = pg.fetch_one(
+        "SELECT commit_sha FROM repo_docs WHERE user_id = %s AND repo_id = %s "
+        "AND commit_sha IS NOT NULL LIMIT 1",
+        (user_id, repo_id),
+    )
+    return row.get("commit_sha") if row else None
+
+
+def delete_repo_docs(user_id: int, repo_id: int) -> None:
+    pg.execute(
+        "DELETE FROM repo_docs WHERE user_id = %s AND repo_id = %s",
+        (user_id, repo_id),
+    )
+
+
+def list_repo_docs(user_id: int, repo_id: int, limit: int = 8) -> List[dict]:
+    rows = pg.query(
+        "SELECT file_path, chunk_index, text, commit_sha, pushed_at FROM repo_docs "
+        "WHERE user_id = %s AND repo_id = %s ORDER BY file_path, chunk_index LIMIT %s",
+        (user_id, repo_id, limit),
+    )
+    return [
+        {
+            "file_path": row["file_path"],
+            "chunk_index": row["chunk_index"],
+            "text": row["text"] or "",
+            "commit_sha": row.get("commit_sha"),
+            "pushed_at": row["pushed_at"].isoformat() if row.get("pushed_at") else None,
+        }
+        for row in rows
+    ]
+
+
+def search_repo_docs(
+    user_id: int,
+    query_text: str,
+    limit: int = 10,
+    vector: Optional[List[float]] = None,
+) -> List[dict]:
+    """Semantic or keyword search over repository Markdown chunks."""
+    pg.ensure_schema()
+    base_fields = (
+        "d.repo_id, r.full_name, d.file_path, d.text, d.commit_sha, d.pushed_at"
+    )
+    if vector is not None:
+        rows = pg.query(
+            f"SELECT {base_fields}, 1 - (d.embedding <=> %s::vector) AS similarity "
+            "FROM repo_docs d JOIN repos r ON r.user_id = d.user_id AND r.id = d.repo_id "
+            "WHERE d.user_id = %s AND d.embedding IS NOT NULL "
+            "ORDER BY d.embedding <=> %s::vector LIMIT %s",
+            (pg.vec_literal(vector), user_id, pg.vec_literal(vector), limit * 4),
+        )
+        out: List[dict] = []
+        seen = set()
+        for row in rows:
+            key = (row["repo_id"], row["file_path"])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                {
+                    "repo_id": int(row["repo_id"]),
+                    "full_name": row["full_name"],
+                    "file_path": row["file_path"],
+                    "text": row["text"] or "",
+                    "commit_sha": row.get("commit_sha"),
+                    "pushed_at": row["pushed_at"].isoformat() if row.get("pushed_at") else None,
+                    "similarity": float(row["similarity"] or 0),
+                    "match": "semantic",
+                }
+            )
+            if len(out) >= limit:
+                break
+        return out
+
+    like = f"%{query_text}%"
+    rows = pg.query(
+        f"SELECT {base_fields} FROM repo_docs d "
+        "JOIN repos r ON r.user_id = d.user_id AND r.id = d.repo_id "
+        "WHERE d.user_id = %s AND (d.text ILIKE %s OR d.file_path ILIKE %s OR r.full_name ILIKE %s) "
+        "ORDER BY d.repo_id, d.file_path, d.chunk_index LIMIT %s",
+        (user_id, like, like, like, limit),
+    )
+    out = []
+    seen = set()
+    for row in rows:
+        key = (row["repo_id"], row["file_path"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "repo_id": int(row["repo_id"]),
+                "full_name": row["full_name"],
+                "file_path": row["file_path"],
+                "text": row["text"] or "",
+                "commit_sha": row.get("commit_sha"),
+                "pushed_at": row["pushed_at"].isoformat() if row.get("pushed_at") else None,
+                "match": "keyword",
+            }
+        )
+    return out
+
+
+# --------------------------------------------------------------------------
 # Links
 # --------------------------------------------------------------------------
 def get_links(user_id: int, repo_id: int) -> List[dict]:

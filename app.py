@@ -103,6 +103,9 @@ class FIFOCache:
         self.cache.move_to_end(key)
         self._trim()
 
+    def delete(self, key):
+        self.cache.pop(key, None)
+
     def _trim(self):
         while len(self.cache) > self.capacity:
             self.cache.popitem(last=False)
@@ -585,6 +588,9 @@ class ScopedFIFOCache:
     def put(self, key, value):
         self._cache.put(f"{self._scope()}:{key}", value)
 
+    def delete(self, key):
+        self._cache.delete(f"{self._scope()}:{key}")
+
 
 class SaaSState(StateManager):
     """Per-user StateManager whose persistence goes to PostgreSQL instead of JSON."""
@@ -808,6 +814,7 @@ class LLMService:
 
     @staticmethod
     def fallback_for_prompt(prompt):
+        _LLM_FALLBACK_FLAG.used = True
         lowered = (prompt or '').lower()
         if 'mood' in lowered or 'feeling' in lowered:
             return 'DONE'
@@ -1698,6 +1705,85 @@ def _summary_with_fallback(llm_text, repo_data, name):
 
 
 SYNC_SCOPES = ('public', 'private', 'organizations', 'shared')
+_LLM_FALLBACK_FLAG = threading.local()
+
+# Markdown documentation vectorization bounds: the homeserver has 8 GB RAM and
+# the ZIP stays in memory, so cap both the number of docs and their total size.
+MARKDOWN_SKIP_PARTS = (
+    'node_modules/', '.git/', 'vendor/', 'dist/', 'build/', '.venv/', 'venv/',
+    '__pycache__/', 'site-packages/', 'target/', 'coverage/', '.next/',
+)
+MARKDOWN_MAX_FILES = 40
+MARKDOWN_MAX_FILE_BYTES = 250_000
+MARKDOWN_MAX_TOTAL_CHARS = 450_000
+MARKDOWN_MAX_CHUNKS = 300
+
+
+def _analysis_model_label():
+    """Human-readable provider/model that produced the current analysis."""
+    provider = str(state.settings.get('primary_llm_provider') or 'ollama').lower()
+    if provider == 'deepseek':
+        model = str(state.settings.get('deepseek_model') or 'deepseek-chat')
+        if not str(state.settings.get('deepseek_api_key') or '').strip():
+            return 'fallback/no-deepseek-key'
+    else:
+        model = str(state.settings.get('ollama_model') or 'llama3.1')
+    label = f'{provider}/{model}'
+    if getattr(_LLM_FALLBACK_FLAG, 'used', False):
+        label = f'fallback ({label})'
+    return label
+
+
+def _is_markdown_path(path):
+    lowered = str(path or '').lower()
+    if not lowered.endswith('.md'):
+        return False
+    padded = f'/{lowered}'
+    return not any(part in padded for part in MARKDOWN_SKIP_PARTS)
+
+
+def extract_markdown_docs(zip_bytes):
+    """Read ``*.md`` files from a ZIP in RAM (README, AGENTS, ROADMAP, ...)."""
+    docs = []
+    total_chars = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            for info in archive.infolist():
+                if len(docs) >= MARKDOWN_MAX_FILES or total_chars >= MARKDOWN_MAX_TOTAL_CHARS:
+                    break
+                if info.is_dir() or info.file_size > MARKDOWN_MAX_FILE_BYTES:
+                    continue
+                if not _is_markdown_path(info.filename):
+                    continue
+                try:
+                    text = archive.read(info).decode('utf-8', errors='ignore').strip()
+                except Exception:
+                    continue
+                if not text:
+                    continue
+                remaining = MARKDOWN_MAX_TOTAL_CHARS - total_chars
+                text = text[:remaining]
+                docs.append({'file_path': info.filename, 'text': text})
+                total_chars += len(text)
+    except zipfile.BadZipFile:
+        return []
+    return docs
+
+
+def _chunk_markdown_docs(docs):
+    chunks = []
+    for doc in docs:
+        for index, chunk in enumerate(riser_tagging.chunk_text(doc.get('text') or '')):
+            text = (chunk or '').strip()
+            if not text:
+                continue
+            chunks.append(
+                {'file_path': doc.get('file_path') or 'README.md', 'chunk_index': index, 'text': text}
+            )
+            if len(chunks) >= MARKDOWN_MAX_CHUNKS:
+                return chunks
+    return chunks
+
 
 
 def _normalize_sync_scopes(payload):
@@ -1782,14 +1868,16 @@ class RepoAnalyzer:
         try:
             repo = Github(self.token).get_repo(repo_name)
             messages = []
-            for commit in list(repo.get_commits()[:5]):
+            commits = list(repo.get_commits()[:5])
+            for commit in commits:
                 message = getattr(getattr(commit, 'commit', None), 'message', None)
                 if message:
                     messages.append(message)
-            return messages
+            commit_sha = commits[0].sha if commits else None
+            return messages, commit_sha
         except Exception as exc:
             state.log(f'[repo-sync] commit fetch failed for {repo_name}: {exc}')
-            return []
+            return [], None
 
     def fetch_zip(self, repo_name):
         cached = state.repo_cache.get(repo_name)
@@ -1804,6 +1892,46 @@ class RepoAnalyzer:
             state.repo_cache.put(repo_name, resp.content)
             return resp.content
         return None
+
+    def _vectorize_markdown_docs(self, repo_data, docs, force=False):
+        """Chunk + embed Markdown docs and store them in pgvector."""
+        if not riser_config.IS_SAAS:
+            return 0
+        user_id = get_current_user()
+        if user_id is None:
+            return 0
+        repo_id = repo_data.get('id')
+        name = repo_data.get('full_name') or repo_data.get('name') or ''
+        commit_sha = repo_data.get('commit_sha')
+        if not force and commit_sha and riser_store.repo_docs_commit(user_id, repo_id) == commit_sha:
+            state.log(f'[repo-docs] {name}: commit {str(commit_sha)[:7]} unchanged, skipping vectors')
+            return 0
+        chunks = _chunk_markdown_docs(docs)
+        if not chunks:
+            riser_store.replace_repo_docs(
+                user_id, repo_id, [], commit_sha, repo_data.get('pushed_at')
+            )
+            state.log(f'[repo-docs] {name}: no Markdown docs found')
+            return 0
+        embedder = get_embedding_service(lambda: state.settings)
+        embeddings = embedder.embed([chunk['text'] for chunk in chunks], background=True)
+        riser_store.replace_repo_docs(
+            user_id,
+            repo_id,
+            [
+                {**chunk, 'embedding': embedding}
+                for chunk, embedding in zip(chunks, embeddings)
+            ],
+            commit_sha,
+            repo_data.get('pushed_at'),
+        )
+        state.log(f'[repo-docs] {name}: vectorized {len(chunks)} chunks from {len(docs)} files')
+        return len(chunks)
+
+    def vectorize_markdown(self, repo_data, zip_content, force=False):
+        return self._vectorize_markdown_docs(
+            repo_data, extract_markdown_docs(zip_content), force=force
+        )
 
     def fetch_readme_and_files(self, repo_name):
         payload = {'readme': '', 'files': [], 'tech_stack': []}
@@ -1869,8 +1997,9 @@ class RepoAnalyzer:
                     stack.add('api')
         return sorted(stack)
 
-    def analyze(self, repo_data, generation=None):
+    def analyze(self, repo_data, generation=None, force_docs=False):
         name = repo_data['full_name']
+        _LLM_FALLBACK_FLAG.used = False
         with state.work_gate:
             try:
                 if generation is not None and not state.is_current_scan(generation):
@@ -1882,21 +2011,23 @@ class RepoAnalyzer:
                     if match is not None:
                         match['status'] = 'analyzing'
                 state.log(f'[repo-sync] starting {name}')
-                repo_data['commits'] = self._recent_commits(name)
+                messages, commit_sha = self._recent_commits(name)
+                repo_data['commits'] = messages
+                repo_data['commit_sha'] = commit_sha
                 if not state.settings.get('zip_processing_enabled', True):
-                    self._analyze_lightweight(repo_data, generation, name)
+                    self._analyze_lightweight(repo_data, generation, name, force_docs=force_docs)
                     return
                 zip_content = self.fetch_zip(name)
                 if not zip_content:
                     state.log(f'[repo-sync] skipped {name}: zip unavailable')
                     self._finish_repo(repo_data, generation, {'status': 'error', 'description': repo_data.get('description') or 'ZIP unavailable'})
                     return
-                self._analyze_zip(repo_data, generation, name, zip_content)
+                self._analyze_zip(repo_data, generation, name, zip_content, force_docs=force_docs)
             except Exception as exc:
                 state.log(f'[repo-sync] failed {name}: {exc}')
                 self._finish_repo(repo_data, generation, {'status': 'error', 'description': 'Analysis failed'})
 
-    def _analyze_lightweight(self, repo_data, generation, name):
+    def _analyze_lightweight(self, repo_data, generation, name, force_docs=False):
         repo_context = self.fetch_readme_and_files(name)
         readme = (repo_context.get('readme') or '').strip()
         file_names = repo_context.get('files') or []
@@ -1910,6 +2041,15 @@ class RepoAnalyzer:
             mood = 'DONE'
         if not tshirt:
             tshirt = 'M'
+        if readme:
+            try:
+                self._vectorize_markdown_docs(
+                    repo_data,
+                    [{'file_path': 'README.md', 'text': readme}],
+                    force=force_docs,
+                )
+            except Exception as exc:
+                state.log(f'[repo-docs] {name}: vectorization failed: {exc}')
         self._finish_repo(repo_data, generation, {
             'id': repo_data['id'],
             'name': name,
@@ -1932,6 +2072,9 @@ class RepoAnalyzer:
             'tags': tags,
             'content_hash': repo_data.get('content_hash'),
             'tag_fingerprint': state.tag_fingerprint(),
+            'commit_sha': repo_data.get('commit_sha'),
+            'analyzed_model': _analysis_model_label(),
+            'analyzed_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
             'cache_hit': False,
             'readme_excerpt': readme[:2000],
         })
@@ -1951,7 +2094,7 @@ class RepoAnalyzer:
         if flush_now:
             state.flush_scan_cache()
 
-    def _analyze_zip(self, repo_data, generation, name, zip_content):
+    def _analyze_zip(self, repo_data, generation, name, zip_content, force_docs=False):
 
         data = {'todos': [], 'secrets': [], 'env_vars': set(), 'db_schemas': set(), 'tech_stack': [], 'custom_lines': 0, 'smells': [], 'endpoints': [], 'mental_debt': []}
         snippets = []
@@ -2024,6 +2167,10 @@ class RepoAnalyzer:
         tags = LayaDecisionService().score(' '.join(snippets) or name)
         if generation is not None and not state.is_current_scan(generation):
             return
+        try:
+            self.vectorize_markdown(repo_data, zip_content, force=force_docs)
+        except Exception as exc:
+            state.log(f'[repo-docs] {name}: vectorization failed: {exc}')
 
         self._finish_repo(repo_data, generation, {
             'id': repo_data['id'],
@@ -2048,6 +2195,9 @@ class RepoAnalyzer:
             'tags': tags,
             'content_hash': repo_data.get('content_hash'),
             'tag_fingerprint': state.tag_fingerprint(),
+            'commit_sha': repo_data.get('commit_sha'),
+            'analyzed_model': _analysis_model_label(),
+            'analyzed_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
             'cache_hit': False,
         })
         state.log(f"[repo-sync] complete {name}: loc={data['custom_lines']}, mood={mood}, effort={tshirt}, abandoned_days={days_abandoned}")
@@ -2107,6 +2257,20 @@ class ChatLinker:
         return ''
 
     @staticmethod
+    def repo_docs_excerpt(repo):
+        """Markdown docs give the linker far richer behavior than the description."""
+        if not riser_config.IS_SAAS:
+            return ''
+        user_id = get_current_user()
+        if user_id is None:
+            return ''
+        try:
+            docs = riser_store.list_repo_docs(user_id, repo.get('id'), limit=6)
+        except Exception:
+            return ''
+        return ' '.join(str(doc.get('text') or '') for doc in docs)[:1200]
+
+    @staticmethod
     def dossier_body(repo):
         parts = [
             repo.get('description') or '',
@@ -2114,6 +2278,7 @@ class ChatLinker:
             ' '.join(str(item) for item in (repo.get('endpoints') or [])),
             ' '.join(str(item) for item in (repo.get('todos') or [])),
             ChatLinker.readme_excerpt(repo),
+            ChatLinker.repo_docs_excerpt(repo),
         ]
         return '\n'.join(str(part) for part in parts if part)
 
@@ -2735,7 +2900,7 @@ def upload_chats():
     return jsonify({'status': 'success', 'count': uploaded_count, 'files': current_chat_files()})
 
 
-def _build_repo_profiles(ordered, tag_fp, previous):
+def _build_repo_profiles(ordered, tag_fp, previous, force_reanalyze=False):
     """Shared repo-card construction: seed every card, mark dirty ones for analysis."""
     profiles = []
     dirty = []
@@ -2753,7 +2918,8 @@ def _build_repo_profiles(ordered, tag_fp, previous):
         fingerprint = content_fingerprint(r.id, pushed, size)
         cached = previous.get(str(r.id))
         cache_hit = bool(
-            cached
+            not force_reanalyze
+            and cached
             and cached.get('status') == 'ready'
             and cached.get('content_hash') == fingerprint
             and cached.get('tag_fingerprint') == tag_fp
@@ -2808,6 +2974,8 @@ def _build_repo_profiles(ordered, tag_fp, previous):
                 'cache_hit': False,
                 'pushed_at': pushed_iso,
                 'days_abandoned': days_abandoned,
+                'commit_sha': (cached or {}).get('commit_sha'),
+                'analyzed_model': (cached or {}).get('analyzed_model'),
                 'custom_lines': (cached or {}).get('custom_lines'),
                 'abandon_score': (cached or {}).get('abandon_score'),
                 'secrets': (cached or {}).get('secrets'),
@@ -2839,6 +3007,7 @@ def saas_scan_github():
     scopes = _normalize_sync_scopes(payload)
     if not scopes:
         return jsonify({'error': 'Select at least one repository scope.'}), 400
+    force_reanalyze = bool(payload.get('force_reanalyze'))
     try:
         g = Github(token)
         user = g.get_user()
@@ -2846,10 +3015,12 @@ def saas_scan_github():
         ordered = sorted(repos, key=lambda r: (r.updated_at or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc), r.full_name.lower()), reverse=True)
 
         state.start_scan_generation()
-        state.log(f'[repo-sync] discovered {len(ordered)} repos via OAuth token (scopes: {", ".join(scopes)})')
+        state.log(f'[repo-sync] discovered {len(ordered)} repos via OAuth token (scopes: {", ".join(scopes)}{", force" if force_reanalyze else ""})')
         tag_fp = state.tag_fingerprint()
         previous = {str(repo.get('id')): repo for repo in state.repos}
-        profiles, dirty = _build_repo_profiles(ordered, tag_fp, previous)
+        profiles, dirty = _build_repo_profiles(
+            ordered, tag_fp, previous, force_reanalyze=force_reanalyze
+        )
 
         with state.lock:
             state.repos = profiles
@@ -2863,6 +3034,19 @@ def saas_scan_github():
                 {'repo_id': profile.get('id')},
                 f"analyze {profile.get('full_name')}",
             )
+        # One-time Markdown backfill for repos analyzed before doc vectors existed.
+        for profile in profiles:
+            if (
+                profile.get('cache_hit')
+                and profile.get('status') == 'ready'
+                and not profile.get('commit_sha')
+            ):
+                riser_jobs.enqueue(
+                    user_id,
+                    'repo_docs',
+                    {'repo_id': profile.get('id'), 'force_docs': False},
+                    f"docs {profile.get('full_name')}",
+                )
         with state.lock:
             state.scan_in_progress = bool(dirty)
             if not dirty:
@@ -2886,6 +3070,7 @@ def scan_github():
     scopes = _normalize_sync_scopes(payload)
     if not scopes:
         return jsonify({'error': 'Select at least one repository scope.'}), 400
+    force_reanalyze = bool(payload.get('force_reanalyze'))
 
     try:
         g = Github(token)
@@ -2894,12 +3079,14 @@ def scan_github():
         ordered = sorted(repos, key=lambda r: (r.updated_at or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc), r.full_name.lower()), reverse=True)
 
         generation = state.start_scan_generation()
-        state.log(f'[repo-sync] discovered {len(ordered)} repos via GitHub token (scopes: {", ".join(scopes)}); beginning in-memory sync')
+        state.log(f'[repo-sync] discovered {len(ordered)} repos via GitHub token (scopes: {", ".join(scopes)}{", force" if force_reanalyze else ""}); beginning in-memory sync')
 
         analyzer = RepoAnalyzer(token, payload.get('ollama_url'), payload.get('ollama_model'))
         tag_fp = state.tag_fingerprint()
         previous = {str(repo.get('id')): repo for repo in state.repos}
-        profiles, dirty = _build_repo_profiles(ordered, tag_fp, previous)
+        profiles, dirty = _build_repo_profiles(
+            ordered, tag_fp, previous, force_reanalyze=force_reanalyze
+        )
 
         with state.lock:
             state.repos = profiles
@@ -3152,6 +3339,116 @@ def update_repo_link(repo_id, fingerprint):
     return jsonify({'status': 'success', 'repo': public_repo(updated) if updated else None})
 
 
+def _github_repo_snapshot(token, full_name):
+    """Latest metadata + default-branch commit SHA for one repository."""
+    repo = Github(token).get_repo(full_name)
+    commits = list(repo.get_commits()[:1])
+    commit_sha = commits[0].sha if commits else None
+    return repo, commit_sha
+
+
+@app.route('/api/repos/<repo_id>/resync', methods=['POST'])
+def resync_repo(repo_id):
+    payload = request.get_json(silent=True) or {}
+    if riser_config.IS_SAAS:
+        user_id = get_current_user()
+        token = riser_auth.get_user_access_token(user_id) if user_id else None
+        if not token:
+            return jsonify({'error': 'GitHub token unavailable; please sign in again.'}), 401
+    else:
+        user_id = None
+        token = payload.get('token')
+        if not token:
+            return jsonify({'error': 'GitHub token is required.'}), 400
+    repo = _repo_by_id(repo_id)
+    if repo is None:
+        return jsonify({'error': 'Repo not found.'}), 404
+    try:
+        github_repo, commit_sha = _github_repo_snapshot(token, repo.get('full_name'))
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({'error': f'GitHub metadata refresh failed: {exc}'}), 502
+    pushed = getattr(github_repo, 'pushed_at', None)
+    pushed_iso = pushed.isoformat() if isinstance(pushed, datetime.datetime) else None
+    size = getattr(github_repo, 'size', 0)
+    if not isinstance(size, int):
+        size = 0
+    fingerprint = content_fingerprint(repo.get('id'), pushed, size)
+    changed = fingerprint != repo.get('content_hash') or not repo.get('commit_sha')
+    needs_analysis = changed or repo.get('status') != 'ready'
+    with state.lock:
+        repo.update({
+            'full_name': getattr(github_repo, 'full_name', repo.get('full_name')),
+            'name': getattr(github_repo, 'name', repo.get('name')),
+            'size': size,
+            'pushed_at': pushed_iso,
+            'updated_at': getattr(github_repo, 'updated_at', repo.get('updated_at')),
+            'last_update': getattr(github_repo, 'updated_at', repo.get('last_update')),
+            'days_abandoned': _abandoned_days({'pushed_at': pushed_iso, 'last_update': getattr(github_repo, 'updated_at', None)}),
+            'content_hash': fingerprint,
+        })
+        if needs_analysis:
+            repo['status'] = 'pending'
+    state.flush_scan_cache()
+    if needs_analysis:
+        # The old ZIP in the RAM cache may predate the new commit.
+        try:
+            state.repo_cache.delete(repo.get('full_name'))
+        except Exception:
+            pass
+        if riser_config.IS_SAAS:
+            job_id = riser_jobs.enqueue(
+                user_id, 'repo_analyze',
+                {'repo_id': repo.get('id'), 'force_docs': True},
+                f"resync {repo.get('full_name')}",
+            )
+        else:
+            analyzer = RepoAnalyzer(token, payload.get('ollama_url'), payload.get('ollama_model'))
+            future = executor.submit(analyzer.analyze, repo)
+            state.track_future(future, state.scan_generation)
+            job_id = None
+        return jsonify({'status': 'queued', 'changed': True, 'job': 'repo_analyze', 'job_id': job_id})
+    if riser_config.IS_SAAS:
+        job_id = riser_jobs.enqueue(
+            user_id, 'repo_docs',
+            {'repo_id': repo.get('id'), 'commit_sha': commit_sha, 'force_docs': True},
+            f"refresh docs {repo.get('full_name')}",
+        )
+        return jsonify({'status': 'queued', 'changed': False, 'job': 'repo_docs', 'job_id': job_id})
+    return jsonify({'status': 'unchanged', 'changed': False})
+
+
+@app.route('/api/repos/<repo_id>/reanalyze', methods=['POST'])
+def reanalyze_repo(repo_id):
+    payload = request.get_json(silent=True) or {}
+    if riser_config.IS_SAAS:
+        user_id = get_current_user()
+        token = riser_auth.get_user_access_token(user_id) if user_id else None
+        if not token:
+            return jsonify({'error': 'GitHub token unavailable; please sign in again.'}), 401
+    else:
+        user_id = None
+        token = payload.get('token')
+        if not token:
+            return jsonify({'error': 'GitHub token is required.'}), 400
+    repo = _repo_by_id(repo_id)
+    if repo is None:
+        return jsonify({'error': 'Repo not found.'}), 404
+    with state.lock:
+        repo['status'] = 'pending'
+    state.flush_scan_cache()
+    if riser_config.IS_SAAS:
+        job_id = riser_jobs.enqueue(
+            user_id, 'repo_analyze', {'repo_id': repo.get('id')},
+            f"re-evaluate {repo.get('full_name')}",
+        )
+    else:
+        analyzer = RepoAnalyzer(token, payload.get('ollama_url'), payload.get('ollama_model'))
+        future = executor.submit(analyzer.analyze, repo)
+        state.track_future(future, state.scan_generation)
+        job_id = None
+    return jsonify({'status': 'queued', 'job': 'repo_analyze', 'job_id': job_id})
+
+
 @app.route('/api/time_travel/<repo_id>', methods=['POST'])
 def time_travel(repo_id):
     if riser_config.IS_SAAS:
@@ -3227,7 +3524,8 @@ def _saas_repo_analyze(job):
         riser_jobs.update_progress(job['id'], 1.0, 'GitHub token unavailable; sign in again')
         return
     analyzer = RepoAnalyzer(token, None, None)
-    analyzer.analyze(repo, generation=None)
+    force_docs = bool(job['payload'].get('force_docs'))
+    analyzer.analyze(repo, generation=None, force_docs=force_docs)
     state.flush_scan_cache()
     with state.lock:
         remaining = any(r.get('status') in ('pending', 'analyzing') for r in state.repos)
@@ -3235,6 +3533,49 @@ def _saas_repo_analyze(job):
             state.scan_in_progress = False
             state.scan_finished_at = datetime.datetime.now(datetime.timezone.utc)
     riser_jobs.update_progress(job['id'], 1.0, f"analyzed {repo.get('full_name')}")
+
+
+def _saas_repo_docs(job):
+    """Refresh only a repo's Markdown doc vectors (manual resync/backfill)."""
+    user_id = int(job['user_id'])
+    set_current_user(user_id)
+    repo = next((r for r in state.repos if str(r.get('id')) == str(job['payload'].get('repo_id'))), None)
+    if repo is None:
+        return
+    token = riser_auth.get_user_access_token(user_id)
+    if not token:
+        riser_jobs.update_progress(job['id'], 1.0, 'GitHub token unavailable; sign in again')
+        return
+    force = bool(job['payload'].get('force_docs'))
+    if job['payload'].get('commit_sha'):
+        repo['commit_sha'] = job['payload']['commit_sha']
+    if not repo.get('commit_sha'):
+        try:
+            _, commit_sha = _github_repo_snapshot(token, repo.get('full_name'))
+            if commit_sha:
+                repo['commit_sha'] = commit_sha
+        except Exception as exc:  # noqa: BLE001
+            state.log(f'[repo-docs] {repo.get("full_name")}: commit lookup failed: {exc}')
+    commit_sha = repo.get('commit_sha')
+    if (
+        not force
+        and commit_sha
+        and riser_store.repo_docs_commit(user_id, repo.get('id')) == commit_sha
+    ):
+        riser_jobs.update_progress(job['id'], 1.0, 'doc vectors already current')
+        return
+    analyzer = RepoAnalyzer(token, None, None)
+    zip_content = analyzer.fetch_zip(repo.get('full_name'))
+    if not zip_content:
+        riser_jobs.update_progress(job['id'], 1.0, 'ZIP unavailable')
+        return
+    try:
+        count = analyzer.vectorize_markdown(repo, zip_content, force=True)
+        state.flush_scan_cache()
+        riser_jobs.update_progress(job['id'], 1.0, f'vectorized {count} doc chunks')
+    except Exception as exc:  # noqa: BLE001
+        state.log(f'[repo-docs] resync failed for {repo.get("full_name")}: {exc}')
+        riser_jobs.update_progress(job['id'], 1.0, 'doc vectorization failed')
 
 
 def _vectorize_chats(user_id, chat_ids, job_id):
@@ -3379,7 +3720,7 @@ def search_corpus():
     query_text = (request.args.get('q') or '').strip()
     mode = (request.args.get('mode') or 'semantic').strip()
     if not query_text:
-        return jsonify({'results': {'chats': [], 'repos': []}})
+        return jsonify({'results': {'chats': [], 'repos': [], 'repo_docs': []}})
     if riser_config.IS_SAAS:
         user_id = get_current_user()
         vector = None
@@ -3387,11 +3728,13 @@ def search_corpus():
             embedder = get_embedding_service(lambda: state.settings)
             vector = embedder.embed_one(query_text, background=False)
             chats = riser_store.search_chats(user_id, query_text, limit=20, vector=vector)
+            repo_docs = riser_store.search_repo_docs(user_id, query_text, limit=12, vector=vector)
             repos = []
         else:
             chats = riser_store.search_chats(user_id, query_text, limit=20)
+            repo_docs = riser_store.search_repo_docs(user_id, query_text, limit=12)
             repos = riser_store.search_repos(user_id, query_text, limit=10)
-        return jsonify({'results': {'chats': chats, 'repos': repos}})
+        return jsonify({'results': {'chats': chats, 'repos': repos, 'repo_docs': repo_docs}})
     # Local fallback: keyword match over in-memory conversations.
     lowered = query_text.lower()
     chats = [
@@ -3407,7 +3750,7 @@ def search_corpus():
         for chat in state.conversations
         if lowered in ((chat.get('title') or '') + ' ' + (chat.get('text') or '') + ' ' + (chat.get('summary') or '')).lower()
     ][:20]
-    return jsonify({'results': {'chats': chats, 'repos': []}})
+    return jsonify({'results': {'chats': chats, 'repos': [], 'repo_docs': []}})
 
 
 # -- Job queue progress --------------------------------------------------
@@ -3509,6 +3852,7 @@ def bootstrap():
         'is_saas': riser_config.IS_SAAS,
         'authenticated': bool(session.get('user_id')) or bool(session.get('is_admin')),
         'is_admin': bool(session.get('is_admin')),
+        'user_id': int(session['user_id']) if session.get('user_id') else None,
         'github_login': None,
         'oauth_configured': riser_auth.oauth_configured() if riser_config.IS_SAAS else False,
         'settings': {},
@@ -3546,6 +3890,7 @@ def _start_saas_runtime():
     _saas_worker = riser_jobs.Worker(
         {
             'repo_analyze': _saas_repo_analyze,
+            'repo_docs': _saas_repo_docs,
             'chat_vectorize': _saas_chat_vectorize,
             'chat_retag': _saas_chat_retag,
             'chat_link': _saas_chat_link,

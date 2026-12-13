@@ -199,6 +199,21 @@ SCHEMA = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS repo_docs (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        repo_id BIGINT NOT NULL,
+        file_path TEXT NOT NULL,
+        chunk_index INT NOT NULL,
+        text TEXT NOT NULL,
+        embedding vector(1024),
+        commit_sha TEXT,
+        pushed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (user_id, repo_id, file_path, chunk_index)
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS tag_assignments (
         user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         bucket TEXT NOT NULL,
@@ -230,6 +245,7 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_chats_user_created ON chats (user_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_repos_user ON repos (user_id, status)",
     "CREATE INDEX IF NOT EXISTS idx_chunks_chat ON chat_chunks (user_id, chat_id)",
+    "CREATE INDEX IF NOT EXISTS idx_docs_repo ON repo_docs (user_id, repo_id)",
     "CREATE INDEX IF NOT EXISTS idx_links_repo ON repo_chat_links (user_id, repo_id)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_status ON job_queue (status, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_user ON job_queue (user_id, created_at DESC)",
@@ -237,6 +253,8 @@ INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_chats_search ON chats USING GIN (search)",
     # Vector search: HNSW cosine over 1024-dim chunk embeddings.
     "CREATE INDEX IF NOT EXISTS idx_chunks_embedding ON chat_chunks "
+    "USING hnsw (embedding vector_cosine_ops)",
+    "CREATE INDEX IF NOT EXISTS idx_docs_embedding ON repo_docs "
     "USING hnsw (embedding vector_cosine_ops)",
     "CREATE INDEX IF NOT EXISTS idx_tags_embedding ON tags USING hnsw (embedding vector_cosine_ops)",
 ]
