@@ -429,12 +429,16 @@ h1 {
 }
 
 .repo-card .card-desc {
+  min-height: 91px;
+  max-height: 91px;
+  overflow: hidden;
+}
+
+.repo-card .card-desc span {
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  min-height: 90px;
-  max-height: 92px;
 }
 
 .repo-card .chip-row { margin: 4px 0; }

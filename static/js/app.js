@@ -1343,7 +1343,7 @@ const app = {
                         <div class="chip-row" data-field="status"></div>
                         <div class="chip-row" data-field="badges"></div>
                         <div class="chip-row" data-field="tags"></div>
-                        <div class="card-desc" data-field="description"></div>
+                        <div class="card-desc"><span data-field="description"></span></div>
                         <div class="card-footer">
                             <button type="button" class="btn outline full links-btn"></button>
                             <button type="button" class="btn outline full travel-btn" style="border-color:var(--primary); color:var(--primary);">⏳ Gen Time Travel Prompt</button>
