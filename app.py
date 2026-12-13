@@ -1785,6 +1785,14 @@ def _chunk_markdown_docs(docs):
     return chunks
 
 
+def _embed_in_batches(embedder, texts, batch_size=8):
+    """Keep Ollama requests small enough for the 8 GB homeserver to finish."""
+    embeddings = []
+    for start in range(0, len(texts), batch_size):
+        embeddings.extend(embedder.embed(texts[start:start + batch_size], background=True))
+    return embeddings
+
+
 
 def _normalize_sync_scopes(payload):
     """Map the scope payload to the supported keys; missing means all repos."""
@@ -1914,7 +1922,7 @@ class RepoAnalyzer:
             state.log(f'[repo-docs] {name}: no Markdown docs found')
             return 0
         embedder = get_embedding_service(lambda: state.settings)
-        embeddings = embedder.embed([chunk['text'] for chunk in chunks], background=True)
+        embeddings = _embed_in_batches(embedder, [chunk['text'] for chunk in chunks])
         riser_store.replace_repo_docs(
             user_id,
             repo_id,
@@ -3036,17 +3044,20 @@ def saas_scan_github():
             )
         # One-time Markdown backfill for repos analyzed before doc vectors existed.
         for profile in profiles:
-            if (
-                profile.get('cache_hit')
-                and profile.get('status') == 'ready'
-                and not profile.get('commit_sha')
-            ):
-                riser_jobs.enqueue(
-                    user_id,
-                    'repo_docs',
-                    {'repo_id': profile.get('id'), 'force_docs': False},
-                    f"docs {profile.get('full_name')}",
-                )
+            if not (profile.get('cache_hit') and profile.get('status') == 'ready'):
+                continue
+            try:
+                has_docs = riser_store.repo_docs_commit(user_id, profile.get('id')) is not None
+            except Exception:
+                has_docs = False
+            if has_docs:
+                continue
+            riser_jobs.enqueue(
+                user_id,
+                'repo_docs',
+                {'repo_id': profile.get('id'), 'force_docs': False},
+                f"docs {profile.get('full_name')}",
+            )
         with state.lock:
             state.scan_in_progress = bool(dirty)
             if not dirty:
@@ -3593,7 +3604,7 @@ def _vectorize_chats(user_id, chat_ids, job_id):
             continue
         summary = f"{chat.get('title') or ''}. {chat.get('summary') or ''}"
         chunks = riser_tagging.chunk_text(chat.get('text') or '', summary=summary)
-        chunk_embeddings = embedder.embed(chunks, background=True)
+        chunk_embeddings = _embed_in_batches(embedder, chunks)
         shift = riser_tagging.detect_topic_shifts(
             chunks, chunk_embeddings, tag_embeddings, aligned_names, threshold=threshold
         )
